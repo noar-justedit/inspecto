@@ -1,0 +1,8 @@
+/target/
+/dist/
+/vendor/ffmpeg/mac/
+/vendor/ffmpeg/win/
+/vendor/*.tar.xz
+.DS_Store
+*.frames.csv
+inspecto_report.*

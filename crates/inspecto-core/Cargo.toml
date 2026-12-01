@@ -1,0 +1,14 @@
+[package]
+name = "inspecto-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+# Rapport PDF (Rust pur, MIT / Apache-2.0). « images » : vignettes JPEG dans le PDF.
+genpdf = { version = "0.2", features = ["images"] }
+# Déjà tiré par genpdf (même version) : réduit les vignettes avant de les mettre dans le PDF.
+image = { version = "0.23", default-features = false, features = ["jpeg"] }
