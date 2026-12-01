@@ -138,6 +138,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "Licences" => "Licences",
         "Third-party licences" => "Licences des composants tiers",
         "Close" => "Fermer",
+        "New version available" => "Nouvelle version disponible",
+        "Download" => "Télécharger",
         _ => key,
     }
 }

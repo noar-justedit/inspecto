@@ -9,6 +9,7 @@ mod filter;
 mod i18n;
 mod player;
 mod timeline;
+mod update;
 mod viewer;
 
 use draw::*;
@@ -64,6 +65,9 @@ struct Saved {
     ignored: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     formats: Option<report::Formats>,
+    /// Version dont l'avis de mise à jour a été fermé : il n'est plus proposé.
+    #[serde(default)]
+    update_dismissed: String,
 }
 
 pub struct App {
@@ -100,6 +104,8 @@ pub struct App {
     formats: report::Formats,
     report_dialog: bool,
     about: bool,
+    update: Arc<Mutex<Option<update::Available>>>,
+    update_dismissed: String,
 }
 
 impl App {
@@ -135,7 +141,10 @@ impl App {
             formats: saved.formats.unwrap_or_default(),
             report_dialog: false,
             about: false,
+            update: Arc::new(Mutex::new(None)),
+            update_dismissed: saved.update_dismissed,
         };
+        update::check(inspecto_core::VERSION, app.update.clone(), cc.egui_ctx.clone());
         if let ProfileSource::Custom(i) = app.source {
             if i >= app.custom_profiles.len() {
                 app.source = ProfileSource::Rushes;
@@ -484,6 +493,7 @@ impl eframe::App for App {
             custom_profiles: self.custom_profiles.clone(),
             ignored: self.ignored.clone(),
             formats: Some(self.formats),
+            update_dismissed: self.update_dismissed.clone(),
         };
         if let Ok(j) = serde_json::to_string(&saved) {
             storage.set_string("inspecto", j);
@@ -555,6 +565,7 @@ impl eframe::App for App {
             });
         self.report_window(&ctx);
         self.about_window(&ctx);
+        self.update_window(&ctx);
 
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(PAGE).inner_margin(Margin { left: 6, right: 16, top: 4, bottom: 12 })).show(ui, |ui| {
             self.results_panel(ui, report.as_ref());
@@ -610,6 +621,43 @@ impl App {
             self.save_report(ctx);
         } else if close {
             self.report_dialog = false;
+        }
+    }
+
+    /// Avis de nouvelle version (comme Ingesto) : Télécharger ou Annuler ; une version refusée
+    /// n'est plus proposée.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.update.lock().unwrap().clone() else { return };
+        if a.version == self.update_dismissed {
+            return;
+        }
+        let lang = self.lang;
+        let mut done = false;
+        egui::Modal::new(egui::Id::NULL.with("update"))
+            .frame(egui::Frame::new().fill(RAISE).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(RichText::new(t(lang, "New version available")).size(16.0).strong());
+                ui.add_space(6.0);
+                let text = if lang == Lang::Fr {
+                    format!("inspecto v{} est disponible. Vous avez la v{}.", a.version, inspecto_core::VERSION)
+                } else {
+                    format!("inspecto v{} is available. You're on v{}.", a.version, inspecto_core::VERSION)
+                };
+                ui.label(RichText::new(text).color(TEXT2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new(t(lang, "Download")).color(GREEN)).fill(tint(GREEN, 0.15))).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&a.url));
+                        done = true;
+                    }
+                    if ui.button(t(lang, "Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        done = true;
+                    }
+                });
+            });
+        if done {
+            self.update_dismissed = a.version;
         }
     }
 

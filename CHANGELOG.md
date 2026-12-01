@@ -9,6 +9,7 @@
 - Windows: no more console windows flashing during the analysis.
 - Fix: the timeline panel shrank by itself after being enlarged.
 - Command line: `--format html,json,csv,pdf`.
+- Update notice at launch when a newer version is on GitHub (Download / Cancel).
 
 ## 0.3.0 (2026-12-01)
 

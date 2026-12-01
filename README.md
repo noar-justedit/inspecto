@@ -4,12 +4,14 @@ Automatic picture and audio QC, by exception. inspecto analyses camera files, pr
 delivery masters without supervision and only reports the sections that need a human look,
 with timecode and a thumbnail. It does not replace your eyes: it tells you where to look.
 
+![inspecto: files, checks, viewer with the selected issue, timeline](docs/screenshots/main.png)
+
 Two ready-made profiles:
 
 - **Rushes**: proxies and camera files on set. *Should this shot be reshot?*
 - **Master**: delivery files. *Is this file deliverable?*
 
-Every check can be ticked or unticked before the analysis.
+Every check can be turned on or off, and tuned, before the analysis.
 
 ## Checks
 
@@ -64,6 +66,8 @@ Column widths, window size, your profiles and ignored issues are kept between la
 "Save report" asks which formats to write (switches): HTML (readable, with thumbnails), PDF
 (A4, to print or send), CSV (spreadsheet), JSON (all data). The choice is kept.
 
+![PDF report](docs/screenshots/report_pdf.png)
+
 `Save report` writes three files in the chosen folder:
 
 - `inspecto_report.html`: self-contained page with thumbnails (it contains images of your media);
@@ -81,6 +85,12 @@ inspecto --list-settings
 ```
 
 The exit code is 0 when every file is OK, 1 when something needs checking, 2 on a problem.
+
+## Updates
+
+At launch, inspecto reads `version.json` on GitHub. When a newer version is published, it offers
+to download it (Download / Cancel); a version you cancel is not offered again. The file is read
+with the system's `curl` (macOS, Windows 10 and later); offline, nothing happens.
 
 ## Build
 
