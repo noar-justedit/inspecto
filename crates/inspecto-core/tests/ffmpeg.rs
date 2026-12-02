@@ -1,0 +1,275 @@
+//! Tests de bout en bout avec le vrai FFmpeg : chaque test fabrique un petit fichier synthétique
+//! et vérifie ce que l'analyse en dit. Sans FFmpeg dans le PATH (ou INSPECTO_FFMPEG_DIR), les
+//! tests sont sautés avec un message.
+
+use inspecto_core::analyze::{analyze_file, FileReport, Verdict};
+use inspecto_core::control::Control;
+use inspecto_core::event::Severity;
+use inspecto_core::profile::{Profile, ProfileKind};
+use inspecto_core::tools::{TempDir, Tools};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn tools() -> Option<Tools> {
+    let t = Tools::locate().ok();
+    if t.is_none() {
+        eprintln!("SKIP: ffmpeg not found");
+    }
+    t
+}
+
+/// Fabrique un fichier avec FFmpeg ; échoue si FFmpeg refuse les arguments. Les fichiers de test
+/// demandent des codeurs absents d'un FFmpeg LGPL (libx264) : INSPECTO_TEST_MAKER désigne un
+/// autre ffmpeg pour les fabriquer, et l'analyse se fait avec le FFmpeg testé (INSPECTO_FFMPEG_DIR).
+fn make(t: &Tools, dir: &TempDir, name: &str, args: &[&str]) -> PathBuf {
+    let out = dir.0.join(name);
+    let maker = std::env::var_os("INSPECTO_TEST_MAKER").map(PathBuf::from).unwrap_or_else(|| t.ffmpeg.clone());
+    let st = Command::new(&maker).args(["-hide_banner", "-v", "error", "-y"]).args(args).arg(&out).status().unwrap();
+    assert!(st.success(), "ffmpeg n'a pas pu fabriquer {name}");
+    out
+}
+
+fn master() -> Profile {
+    Profile::new(ProfileKind::Master)
+}
+
+fn run(t: &Tools, f: &Path, p: &Profile) -> FileReport {
+    analyze_file(t, f, p, None, &|_| {}, &Control::new())
+}
+
+fn labels(r: &FileReport) -> Vec<String> {
+    r.events.iter().map(|e| format!("{:?} {}", e.severity, e.label)).collect()
+}
+
+fn has(r: &FileReport, needle: &str) -> bool {
+    r.events.iter().any(|e| e.label.contains(needle))
+}
+
+const PICTURE: &[&str] = &["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=3"];
+const TONE: &[&str] = &["-f", "lavfi", "-i", "sine=f=440:r=48000:d=3"];
+
+/// Tous les conteneurs courants sont décodés : images comptées, mesures faites, son entendu.
+#[test]
+fn conteneurs_autres_que_mov() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let cases: &[(&str, &[&str])] = &[
+        ("a.mxf", &["-c:v", "mpeg2video", "-b:v", "8M", "-c:a", "pcm_s16le"]),
+        ("a.mkv", &["-c:v", "mpeg2video", "-b:v", "8M", "-c:a", "pcm_s16le"]),
+        ("a.ts", &["-c:v", "mpeg2video", "-b:v", "8M", "-c:a", "mp2"]),
+        ("a.avi", &["-c:v", "mpeg4", "-b:v", "8M", "-c:a", "pcm_s16le"]),
+        ("a.mov", &["-c:v", "mpeg4", "-b:v", "8M", "-c:a", "pcm_s16le"]),
+    ];
+    for (name, codec) in cases {
+        let f = make(&t, &dir, name, &[PICTURE, TONE, codec].concat());
+        let r = run(&t, &f, &master());
+        assert_ne!(r.verdict, Verdict::Failed, "{name}: {:?}", r.error);
+        assert!((74..=76).contains(&r.decoded_frames), "{name}: {} images", r.decoded_frames);
+        assert!(r.stats.as_ref().is_some_and(|s| s.y_max > 100.0), "{name}: mesures absentes");
+        assert!(!has(&r, "could not run") && !has(&r, "decoding error") && !has(&r, "muted track"), "{name}: {:?}", labels(&r));
+        assert!(r.loudness.first().is_some_and(|l| l.integrated_lufs > -40.0), "{name}: loudness absente");
+    }
+}
+
+fn relative_to_cwd(p: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap();
+    let (a, b): (Vec<_>, Vec<_>) = (cwd.components().collect(), p.components().collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut out = PathBuf::new();
+    for _ in common..a.len() {
+        out.push("..");
+    }
+    for c in &b[common..] {
+        out.push(c);
+    }
+    out
+}
+
+/// Un chemin relatif donne exactement le même résultat qu'un chemin absolu.
+#[test]
+fn chemin_relatif() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    // Image hors plage légale : le contrôle « legal » doit la voir dans les deux cas.
+    let f = make(&t, &dir, "hot.mov", &["-f", "lavfi", "-i", "color=white:s=320x180:r=25:d=2,format=yuv420p,lutyuv=y=250", "-c:v", "mpeg4", "-q:v", "2"]);
+    let abs = run(&t, &f, &master());
+    let rel = run(&t, &relative_to_cwd(&f), &master());
+    assert!(has(&abs, "legal range"), "{:?}", labels(&abs));
+    assert_eq!(labels(&abs), labels(&rel));
+}
+
+/// Un fichier dont la vidéo n'a pas de dimensions est refusé tout de suite, sans boucle.
+#[test]
+fn video_sans_dimensions() {
+    let Some(t) = tools() else { return };
+    let v = inspecto_core::probe::VideoStream::default();
+    let r = inspecto_core::frames::for_each_gray_frame(&t, Path::new("x.mov"), "mov", &v, &Control::new(), |_, _| {});
+    assert!(r.is_err());
+    // Début d'un flux TS : ffprobe y voit une vidéo sans taille, ou rien du tout.
+    let dir = TempDir::new("it").unwrap();
+    let full = make(&t, &dir, "full.ts", &[PICTURE, &["-c:v", "libx264", "-preset", "ultrafast"]].concat());
+    let cut = dir.0.join("cut.ts");
+    std::fs::write(&cut, &std::fs::read(&full).unwrap()[..564]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t2 = t.clone();
+    std::thread::spawn(move || tx.send(run(&t2, &cut, &master())).ok());
+    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("l'analyse d'un fichier tronqué ne doit pas tourner sans fin");
+    assert!(r.verdict == Verdict::Failed || has(&r, "No video stream") || has(&r, "No picture decoded"), "{:?} {:?}", r.error, labels(&r));
+}
+
+/// Une source RVB ne peut pas être hors gamut RVB ; une source 16 bits garde une échelle juste.
+#[test]
+fn sources_rvb() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let red = make(&t, &dir, "red.mov", &["-f", "lavfi", "-i", "color=red:s=320x180:r=25:d=2", "-c:v", "qtrle", "-pix_fmt", "rgb24"]);
+    let r = run(&t, &red, &master());
+    assert!(!has(&r, "gamut"), "{:?}", labels(&r));
+    let grey = make(&t, &dir, "grey.mov", &["-f", "lavfi", "-i", "color=gray:s=320x180:r=25:d=2", "-c:v", "png", "-pix_fmt", "rgb48be"]);
+    let r = run(&t, &grey, &master());
+    let s = r.stats.as_ref().expect("mesures");
+    assert!((100.0..=160.0).contains(&s.y_avg), "luminance moyenne {} sur l'échelle 8 bits", s.y_avg);
+    assert!(!has(&r, "Clipped") && !has(&r, "saturation"), "{:?}", labels(&r));
+}
+
+/// Une rotation d'affichage ne change pas l'analyse : même géométrie que le fichier sans rotation.
+#[test]
+fn video_avec_rotation() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    // Bande noire de 16 px à gauche : le contrôle des bords doit la dire à gauche.
+    let src = make(&t, &dir, "plain.mp4", &["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2,drawbox=x=0:y=0:w=16:h=ih:color=black:t=fill", "-c:v", "mpeg4", "-q:v", "2"]);
+    let rot = dir.0.join("rot.mp4");
+    let st = Command::new(&t.ffmpeg).args(["-v", "error", "-y", "-display_rotation", "90", "-i"]).arg(&src).args(["-c", "copy"]).arg(&rot).status().unwrap();
+    assert!(st.success());
+    let (a, b) = (run(&t, &src, &master()), run(&t, &rot, &master()));
+    let borders = |r: &FileReport| r.events.iter().filter(|e| e.check == "borders").map(|e| e.label.clone()).collect::<Vec<_>>();
+    assert!(!borders(&a).is_empty(), "{:?}", labels(&a));
+    assert_eq!(borders(&a), borders(&b));
+    assert_eq!(a.decoded_frames, b.decoded_frames);
+}
+
+/// Stéréo en opposition de phase à 44,1 kHz : signalée (comme à 48 kHz).
+#[test]
+fn phase_a_44100() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    for rate in ["44100", "48000"] {
+        let f = make(&t, &dir, &format!("phase{rate}.wav"), &["-f", "lavfi", "-i", &format!("sine=f=440:r={rate}:d=5"), "-af", "pan=stereo|c0=c0|c1=-1*c0"]);
+        let r = run(&t, &f, &master());
+        assert!(has(&r, "out of phase"), "{rate} Hz: {:?}", labels(&r));
+    }
+}
+
+/// True peak : situé sur la timeline, seulement là où le signal dépasse.
+#[test]
+fn true_peak_localise() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    // 2 s à -20 dBFS, 1 s à pleine échelle, 2 s à -20 dBFS.
+    let f = make(&t, &dir, "tp.wav", &["-f", "lavfi", "-i", "sine=f=997:r=48000:d=5", "-af", "volume='if(between(t,2,3),8,0.8)':eval=frame,pan=stereo|c0=c0|c1=c0"]);
+    let r = run(&t, &f, &master());
+    let tp: Vec<_> = r.events.iter().filter(|e| e.check == "true_peak").collect();
+    assert_eq!(tp.len(), 1, "{:?}", labels(&r));
+    assert!(tp[0].severity == Severity::Error && (45..=55).contains(&tp[0].start_frame) && (70..=80).contains(&tp[0].end_frame), "{} à {}", tp[0].start_frame, tp[0].end_frame);
+    // Limite relevée au-dessus de la crête : plus d'événement.
+    let mut p = master();
+    p.set_value("true_peak.max", 0.0);
+    assert!(!run(&t, &f, &p).events.iter().any(|e| e.check == "true_peak" && e.label.contains("true peak 0.")));
+}
+
+/// Deux pistes mono voisines sont mesurées ensemble : même loudness que la stéréo équivalente.
+#[test]
+fn pistes_mono_mesurees_en_stereo() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let noise = ["-f", "lavfi", "-i", "anoisesrc=d=6:c=pink:r=48000:a=0.2:s=1"];
+    let stereo = make(&t, &dir, "st.mov", &[&noise[..], &["-af", "pan=stereo|c0=c0|c1=c0", "-c:a", "pcm_s24le"]].concat());
+    let dual = make(&t, &dir, "dual.mov", &[&noise[..], &["-filter_complex", "[0:a]asplit=2[l][r]", "-map", "[l]", "-map", "[r]", "-c:a", "pcm_s24le"]].concat());
+    let (a, b) = (run(&t, &stereo, &master()), run(&t, &dual, &master()));
+    assert_eq!((a.loudness.len(), b.loudness.len()), (1, 1));
+    assert_eq!(b.loudness[0].tracks, "1-2");
+    assert!((a.loudness[0].integrated_lufs - b.loudness[0].integrated_lufs).abs() < 0.3, "{} / {}", a.loudness[0].integrated_lufs, b.loudness[0].integrated_lufs);
+}
+
+/// Fichier au format PAD France : la spec ne trouve aucun écart ; un MOV progressif en trouve.
+#[test]
+fn spec_pad_france() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let mut args: Vec<&str> = vec!["-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=2", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-filter_complex", "[1:a]asplit=8[a0][a1][a2][a3][a4][a5][a6][a7]", "-map", "0:v"];
+    for m in ["[a0]", "[a1]", "[a2]", "[a3]", "[a4]", "[a5]", "[a6]", "[a7]"] {
+        args.extend(["-map", m]);
+    }
+    args.extend([
+        "-c:v", "mpeg2video", "-pix_fmt", "yuv422p", "-b:v", "50M", "-minrate", "50M", "-maxrate", "50M", "-bufsize", "17M", "-flags", "+ildct+ilme", "-top", "1", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace",
+        "bt709", "-c:a", "pcm_s24le", "-timecode", "10:00:00:00",
+    ]);
+    let pad = make(&t, &dir, "pad.mxf", &args);
+    let mut p = inspecto_core::preset::Preset::from_json(include_str!("../../../presets/PAD_France_CST-RT-040.json")).unwrap().profile;
+    // Mire de 2 s : seuls les écarts de spec nous intéressent ici.
+    let r = run(&t, &pad, &p);
+    let spec: Vec<String> = r.events.iter().filter(|e| e.check == "spec").map(|e| format!("{} / {}", e.label, e.detail)).collect();
+    assert!(spec.is_empty(), "{spec:?}");
+    assert!(r.spec.as_ref().is_some_and(|s| s.compliant));
+    assert_eq!(r.loudness.len(), 4);
+
+    let mov = make(&t, &dir, "web.mov", &[PICTURE, TONE, &["-c:v", "mpeg4", "-c:a", "aac"]].concat());
+    p.set("loudness", false);
+    let r = run(&t, &mov, &p);
+    for want in ["Spec: container", "Spec: resolution", "Spec: video codec", "Spec: audio tracks", "Spec: audio codec"] {
+        assert!(has(&r, want), "{want} manquant : {:?}", labels(&r));
+    }
+    assert!(r.spec.as_ref().is_some_and(|s| !s.compliant) && r.verdict == Verdict::Problem);
+}
+
+/// Bandes noires dont la taille change : signalées, et la hauteur utile est mesurée.
+#[test]
+fn variation_de_letterbox() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    // Barres de 60 px, sauf entre 2 s et 3 s où celle du haut passe à 30 px.
+    let vf = "testsrc2=s=640x360:r=25:d=5,drawbox=x=0:y=0:w=iw:h=60:color=black:t=fill:enable='not(between(t,2,3))',drawbox=x=0:y=0:w=iw:h=30:color=black:t=fill:enable='between(t,2,3)',drawbox=x=0:y=300:w=iw:h=60:color=black:t=fill";
+    let f = make(&t, &dir, "lb.mov", &["-f", "lavfi", "-i", vf, "-c:v", "mpeg4", "-q:v", "2"]);
+    let r = run(&t, &f, &master());
+    let lb: Vec<_> = r.events.iter().filter(|e| e.check == "letterbox").collect();
+    assert_eq!(lb.len(), 1, "{:?}", labels(&r));
+    assert!((48..=52).contains(&lb[0].start_frame) && (73..=77).contains(&lb[0].end_frame) && lb[0].experimental);
+    assert!(r.stats.as_ref().and_then(|s| s.active_height).is_some_and(|h| (236..=244).contains(&h)));
+    // Letterbox constant : rien.
+    let ok = make(&t, &dir, "ok.mov", &["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=3,drawbox=x=0:y=0:w=iw:h=60:color=black:t=fill,drawbox=x=0:y=300:w=iw:h=60:color=black:t=fill", "-c:v", "mpeg4", "-q:v", "2"]);
+    assert!(!run(&t, &ok, &master()).events.iter().any(|e| e.check == "letterbox"));
+}
+
+/// Une piste audio illisible n'est pas une « piste muette », et un fichier sans son le dit.
+#[test]
+fn passes_en_echec_visibles() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let mute = make(&t, &dir, "mos.mov", &[PICTURE, &["-c:v", "mpeg4"]].concat());
+    let r = run(&t, &mute, &master());
+    assert!(has(&r, "No audio stream"), "{:?}", labels(&r));
+    let wav = make(&t, &dir, "son.wav", TONE);
+    let r = run(&t, &wav, &master());
+    assert!(has(&r, "No video stream") && r.verdict != Verdict::Failed, "{:?}", labels(&r));
+}
+
+/// Arrêt demandé : l'analyse rend la main vite et le dit.
+#[test]
+fn arret_rapide() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let f = make(&t, &dir, "long.mov", &["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=40", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=40", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le"]);
+    let ctl = std::sync::Arc::new(Control::new());
+    let c2 = ctl.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        c2.cancel();
+    });
+    let t0 = std::time::Instant::now();
+    let mut p = master();
+    p.set("compare", false);
+    let r = analyze_file(&t, &f, &p, None, &|_| {}, &ctl);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "arrêt en {:?}", t0.elapsed());
+    assert_eq!(r.error.as_deref(), Some("cancelled"));
+}

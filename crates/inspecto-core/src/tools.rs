@@ -67,3 +67,80 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     }
     c
 }
+
+/// Options de lecture placées avant `-i`. `-ignore_chapters` n'existe que dans le lecteur
+/// MOV/MP4 (FFmpeg refuse de démarrer si on la passe pour un autre conteneur).
+/// `-noautorotate` : l'analyse lit l'image telle qu'elle est codée, sans appliquer la rotation
+/// d'affichage, pour que largeur et hauteur soient celles annoncées par ffprobe.
+pub fn input_opts(container: &str) -> Vec<&'static str> {
+    let mut v = vec!["-hide_banner", "-nostdin", "-v", "error", "-noautorotate"];
+    if container.contains("mov") || container.contains("mp4") {
+        v.extend(["-ignore_chapters", "1"]);
+    }
+    v
+}
+
+/// Chemin absolu d'un fichier. Certaines passes changent de dossier de travail : un chemin
+/// relatif n'y désignerait plus le même fichier.
+pub fn absolute(p: &std::path::Path) -> std::path::PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Lit les lignes de `stderr` d'un processus dans un fil (sans ça, son tuyau peut se remplir
+/// et bloquer le processus). Garde au plus `max` lignes non vides.
+pub fn collect_stderr(stderr: std::process::ChildStderr, max: usize) -> std::thread::JoinHandle<Vec<String>> {
+    use std::io::BufRead;
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        for l in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            if !l.trim().is_empty() && v.len() < max {
+                v.push(l);
+            }
+        }
+        v
+    })
+}
+
+/// Attend la fin d'un processus en surveillant l'arrêt demandé par l'utilisateur : le
+/// processus est tué si l'analyse est arrêtée. Renvoie `None` dans ce cas.
+pub fn wait_or_kill(child: &mut std::process::Child, ctl: &crate::control::Control) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if ctl.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        if let Some(st) = child.try_wait()? {
+            return Ok(Some(st));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+/// Dossier temporaire propre à une passe, supprimé quand la valeur sort de portée (y compris
+/// sur une erreur). Le nom n'est pas devinable et le dossier ne doit pas déjà exister.
+pub struct TempDir(pub std::path::PathBuf);
+
+impl TempDir {
+    pub fn new(tag: &str) -> std::io::Result<TempDir> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        for _ in 0..8 {
+            let name = format!("inspecto-{tag}-{}-{:x}-{}", std::process::id(), nanos, N.fetch_add(1, Ordering::Relaxed));
+            let dir = std::env::temp_dir().join(name);
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(TempDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("temporary folder"))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

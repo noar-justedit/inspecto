@@ -1,0 +1,82 @@
+{
+  "inspecto_preset": 1,
+  "name": "PAD France (CST-RT-040)",
+  "profile": {
+    "kind": "Master",
+    "enabled": [
+      "audio_levels",
+      "borders",
+      "bw",
+      "decode",
+      "dropouts",
+      "dropped",
+      "gamut",
+      "interlace",
+      "letterbox",
+      "levels",
+      "loudness",
+      "phase",
+      "saturation",
+      "silence",
+      "single",
+      "spec",
+      "stream",
+      "temporal",
+      "timecode",
+      "tone",
+      "true_peak",
+      "upscale"
+    ],
+    "values": {
+      "loudness.lra_max": 20.0,
+      "loudness.lra_min": 5.0,
+      "true_peak.max": -3.0
+    },
+    "standard": "cst_rt040",
+    "spec": {
+      "name": "PAD France (CST-RT-040)",
+      "source": "CST-RT-040-TV v1.2 (13 Dec. 2016)",
+      "containers": [
+        "mxf"
+      ],
+      "width": 1920,
+      "height": 1080,
+      "frame_rates": [
+        "25"
+      ],
+      "scan": [
+        "InterlacedTff"
+      ],
+      "video_codecs": [
+        "mpeg2_422"
+      ],
+      "video_bit_depth": 8,
+      "chroma": [
+        "4:2:2"
+      ],
+      "colors": [
+        "bt709"
+      ],
+      "range": null,
+      "video_mbps_min": 48.0,
+      "video_mbps_max": 52.0,
+      "audio_tracks": 8,
+      "audio_channels_per_track": 1,
+      "audio_codecs": [
+        "pcm"
+      ],
+      "audio_sample_rate": 48000,
+      "audio_bit_depth": 24,
+      "start_tc": null,
+      "duration_min_s": null,
+      "duration_max_s": null,
+      "program_on_hour": true,
+      "active_heights": [
+        1080,
+        1038,
+        818,
+        806
+      ]
+    }
+  }
+}

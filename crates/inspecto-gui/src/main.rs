@@ -8,12 +8,14 @@ mod draw;
 mod filter;
 mod i18n;
 mod player;
+mod spec_ui;
 mod timeline;
 mod update;
 mod viewer;
 
 use draw::*;
-use checks::{NamedProfile, ProfileSource};
+use checks::ProfileSource;
+use inspecto_core::preset::Preset;
 use eframe::egui::{self, CornerRadius, FontFamily, FontId, Key, Margin, RichText, Sense, Stroke, Vec2};
 use i18n::{t, Lang};
 use inspecto_core::analyze::{self, FileReport, Verdict};
@@ -48,7 +50,10 @@ pub fn severity_style(s: Severity) -> (&'static str, egui::Color32) {
 
 #[derive(Default)]
 struct Shared {
+    /// Une analyse est en cours.
     running: bool,
+    /// Un rapport est en cours d'écriture (vignettes, fichiers).
+    saving: bool,
     current: usize,
     progress: f32,
     reports: Vec<Option<FileReport>>,
@@ -56,18 +61,23 @@ struct Shared {
 }
 
 /// Ce qui est gardé d'un lancement à l'autre (en plus des tailles de colonnes et de fenêtre).
+/// Chaque champ a une valeur par défaut : un champ absent (version plus ancienne) ne fait pas
+/// perdre les autres.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Saved {
     profile: Option<Profile>,
     source: Option<ProfileSource>,
-    custom_profiles: Vec<NamedProfile>,
+    custom_profiles: Vec<Preset>,
     /// Défauts ignorés par fichier : chemin → clés des événements (`Event::key`).
     ignored: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default)]
     formats: Option<report::Formats>,
     /// Version dont l'avis de mise à jour a été fermé : il n'est plus proposé.
-    #[serde(default)]
     update_dismissed: String,
+    /// Langue de l'interface (anglais par défaut).
+    lang: Option<Lang>,
+    /// Vumètres en true peak plutôt qu'en crête des échantillons.
+    meters_true_peak: bool,
 }
 
 pub struct App {
@@ -77,7 +87,7 @@ pub struct App {
     profile: Profile,
     /// Profil choisi en haut de la fenêtre (le profil courant peut s'en écarter).
     source: ProfileSource,
-    custom_profiles: Vec<NamedProfile>,
+    custom_profiles: Vec<Preset>,
     /// Nom en cours de saisie dans la fenêtre « Enregistrer comme profil ».
     profile_name: Option<String>,
     /// Groupes de contrôles repliés, et contrôle dont les réglages sont ouverts.
@@ -106,15 +116,22 @@ pub struct App {
     about: bool,
     update: Arc<Mutex<Option<update::Available>>>,
     update_dismissed: String,
+    /// Avis de mise à jour fermé pour cette session (après « Télécharger »).
+    update_closed: bool,
+    /// Fenêtre des réglages généraux (langue).
+    settings: bool,
+    pub meters_true_peak: bool,
+    /// Le pointeur est sur l'image (pour Cmd + et Cmd −).
+    pub viewer_hovered: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> App {
         setup_style(&cc.egui_ctx);
         let tools = Tools::locate().ok();
-        let lang = Lang::detect();
+        let saved: Saved = cc.storage.and_then(|s| s.get_string("inspecto")).and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()).map(saved_state).unwrap_or_default();
+        let lang = saved.lang.unwrap_or(Lang::En);
         let shared = Shared { status: if tools.is_none() { t(lang, "FFmpeg not found").into() } else { String::new() }, ..Default::default() };
-        let saved: Saved = cc.storage.and_then(|s| s.get_string("inspecto")).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let mut app = App {
             lang,
             tools,
@@ -143,6 +160,10 @@ impl App {
             about: false,
             update: Arc::new(Mutex::new(None)),
             update_dismissed: saved.update_dismissed,
+            update_closed: false,
+            settings: false,
+            meters_true_peak: saved.meters_true_peak,
+            viewer_hovered: false,
         };
         update::check(inspecto_core::VERSION, app.update.clone(), cc.egui_ctx.clone());
         if let ProfileSource::Custom(i) = app.source {
@@ -150,8 +171,8 @@ impl App {
                 app.source = ProfileSource::Rushes;
             }
         }
-        // Fichiers passés en argument (glisser sur l'icône, ligne de commande).
-        let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+        // Fichiers passés en argument (ligne de commande, « Ouvrir avec » sous Windows).
+        let args: Vec<PathBuf> = std::env::args().skip(1).map(|a| inspecto_core::tools::absolute(Path::new(&a))).collect();
         app.add(&args);
         app
     }
@@ -179,6 +200,7 @@ impl App {
     fn start(&mut self, ctx: &egui::Context) {
         let Some(tools) = self.tools.clone() else { return };
         self.player = None;
+        self.selected_event = None;
         let files = self.files.clone();
         let profile = self.profile.clone();
         let reference = self.reference.clone();
@@ -194,6 +216,17 @@ impl App {
         }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            // Quoi qu'il arrive dans ce fil, l'interface retrouve ses boutons.
+            struct Finish(Arc<Mutex<Shared>>, egui::Context);
+            impl Drop for Finish {
+                fn drop(&mut self) {
+                    if let Ok(mut s) = self.0.lock() {
+                        s.running = false;
+                    }
+                    self.1.request_repaint();
+                }
+            }
+            let _finish = Finish(shared.clone(), ctx.clone());
             let mut done = Vec::new();
             for (i, f) in files.iter().enumerate() {
                 if control.cancelled() {
@@ -217,7 +250,9 @@ impl App {
                 if let Some(keys) = ignored.get(&r.path) {
                     r.apply_ignored(keys);
                 }
-                shared.lock().unwrap().reports[i] = Some(r.clone());
+                if let Some(slot) = shared.lock().unwrap().reports.get_mut(i) {
+                    *slot = Some(r.clone());
+                }
                 done.push((i, r));
                 ctx.request_repaint();
             }
@@ -226,14 +261,17 @@ impl App {
             analyze::batch_checks(&mut reports, &profile);
             let mut s = shared.lock().unwrap();
             for ((i, _), mut r) in done.iter().zip(reports) {
-                // Les contrôles sur le lot renumérotent : on réapplique les défauts ignorés.
-                if let Some(keys) = ignored.get(&r.path) {
-                    r.apply_ignored(keys);
+                // Les contrôles sur le lot renumérotent : on réapplique les défauts ignorés, tels
+                // qu'ils sont à l'écran (l'utilisateur a pu en ignorer pendant que le lot tournait).
+                let keys: BTreeSet<String> = match s.reports.get(*i).and_then(|x| x.as_ref()) {
+                    Some(shown) => shown.events.iter().filter(|e| e.ignored).map(|e| e.key()).collect(),
+                    None => ignored.get(&r.path).cloned().unwrap_or_default(),
+                };
+                r.apply_ignored(&keys);
+                if let Some(slot) = s.reports.get_mut(*i) {
+                    *slot = Some(r);
                 }
-                s.reports[*i] = Some(r);
             }
-            s.running = false;
-            ctx.request_repaint();
         });
     }
 
@@ -246,7 +284,7 @@ impl App {
         let formats = self.formats;
         {
             let mut s = shared.lock().unwrap();
-            s.running = true;
+            s.saving = true;
             s.status = t(lang, "Preparing thumbnails").into();
         }
         std::thread::spawn(move || {
@@ -254,9 +292,11 @@ impl App {
             for r in reports.iter_mut() {
                 report::add_thumbnails(&tools, r);
             }
-            let res = report::write_all(&reports, &dir, "inspecto_report", formats);
+            // Un rapport déjà présent dans le dossier n'est pas écrasé : « inspecto_report 2 »…
+            let stem = report::free_stem(&dir, "inspecto_report", formats);
+            let res = report::write_all(&reports, &dir, &stem, formats);
             let mut s = shared.lock().unwrap();
-            s.running = false;
+            s.saving = false;
             match res {
                 Ok(paths) => {
                     s.status = format!("{} : {}", t(lang, "Report saved"), dir.display());
@@ -340,25 +380,64 @@ impl App {
         }
     }
 
+    /// Défaut suivant ou précédent dans l'ordre du fichier. À partir du défaut sélectionné s'il
+    /// y en a un (deux défauts sur la même image restent tous deux accessibles), sinon à partir
+    /// de la tête de lecture.
     fn jump_issue(&mut self, r: &FileReport, forward: bool) {
         let Some(p) = &self.player else { return };
         let here = p.frame;
         let list = self.positioned(r);
-        let target = if forward { list.iter().find(|(_, f)| *f > here) } else { list.iter().rev().find(|(_, f)| *f < here) };
+        let at = self.selected_event.and_then(|sel| list.iter().position(|(i, _)| *i == sel));
+        let target = match (at, forward) {
+            (Some(k), true) => list.get(k + 1),
+            (Some(k), false) => k.checked_sub(1).and_then(|k| list.get(k)),
+            (None, true) => list.iter().find(|(_, f)| *f >= here),
+            (None, false) => list.iter().rev().find(|(_, f)| *f <= here),
+        };
         if let Some(&(i, _)) = target {
             self.select_event(r, i);
+        }
+    }
+
+    /// Une fenêtre (À propos, rapport, réglages, profil, mise à jour) ou un menu est ouvert.
+    fn modal_open(&self, ctx: &egui::Context) -> bool {
+        let update = self.update.lock().unwrap().as_ref().is_some_and(|a| !self.update_closed && a.version != self.update_dismissed);
+        self.about || self.settings || self.report_dialog || self.profile_name.is_some() || update || egui::Popup::is_any_open(ctx)
+    }
+
+    /// Cmd + / Cmd − / Cmd 0 (Ctrl sous Windows) : zoom de la zone sous le pointeur, la
+    /// timeline si le pointeur est dessus, sinon l'image.
+    fn zoom_shortcuts(&mut self, ctx: &egui::Context) {
+        let (zin, zout, fit) = ctx.input_mut(|i| (take_command(i, &[Key::Plus, Key::Equals]), take_command(i, &[Key::Minus]), take_command(i, &[Key::Num0])));
+        if !(zin || zout || fit) {
+            return;
+        }
+        let Some(p) = &self.player else { return };
+        if self.timeline.hovered && !self.viewer_hovered {
+            if fit {
+                self.timeline.reset_zoom();
+            } else {
+                self.timeline.zoom_step(zin, p.frame, p.media.frames);
+            }
+        } else if fit {
+            self.view.fit();
+        } else {
+            self.view.zoom_by(if zin { 1.5 } else { 1.0 / 1.5 });
         }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, r: &FileReport) {
         // Seule une saisie de texte garde le clavier. Les touches sont consommées ici, avant les
         // boutons : Espace ne déclenche pas en plus le bouton qui a le focus.
-        if self.player.is_none() || ctx.text_edit_focused() {
+        // Rien non plus sous une fenêtre ou un menu ouvert : ses touches lui appartiennent.
+        if self.player.is_none() || ctx.text_edit_focused() || self.modal_open(ctx) {
             return;
         }
-        let none = egui::Modifiers::NONE;
+        self.zoom_shortcuts(ctx);
+        // Seules les flèches se répètent quand la touche reste enfoncée ; Espace, M, J, K, L, I
+        // et O ne comptent qu'une fois par appui.
         let keys = [Key::Space, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::M, Key::J, Key::K, Key::L, Key::I, Key::O];
-        let hit: Vec<bool> = ctx.input_mut(|i| keys.iter().map(|k| i.consume_key(none, *k)).collect());
+        let hit: Vec<bool> = ctx.input_mut(|i| keys.iter().map(|k| take_key(i, *k, matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown))).collect());
         let [space, left, right, up, down, m, j, k, l, key_i, key_o] = hit[..] else { return };
         if up {
             self.jump_issue(r, false);
@@ -398,11 +477,52 @@ impl App {
     }
 }
 
+/// Appui sur `key` sans modificateur, retiré des événements. `repeat` : la répétition
+/// automatique compte aussi ; sinon elle est retirée sans effet.
+fn take_key(i: &mut egui::InputState, key: Key, repeat: bool) -> bool {
+    let mut hit = false;
+    i.events.retain(|e| match e {
+        egui::Event::Key { key: k, pressed: true, repeat: r, modifiers, .. } if *k == key && modifiers.is_none() => {
+            hit |= repeat || !*r;
+            false
+        }
+        _ => true,
+    });
+    hit
+}
+
+/// Appui sur l'une des touches avec Cmd (Ctrl sous Windows), Maj. permise (le « + » de
+/// certains claviers).
+fn take_command(i: &mut egui::InputState, keys: &[Key]) -> bool {
+    let mut hit = false;
+    i.events.retain(|e| match e {
+        egui::Event::Key { key: k, pressed: true, modifiers, .. } if keys.contains(k) && modifiers.command && !modifiers.alt => {
+            hit = true;
+            false
+        }
+        _ => true,
+    });
+    hit
+}
+
+/// Lit l'état enregistré. Un profil de base qui n'existe plus (« PadFrance », version de test de la
+/// 0.4.0) est oublié ; les presets enregistrés sont repassés par les bornes des réglages.
+fn saved_state(mut v: serde_json::Value) -> Saved {
+    if v.get("source").and_then(|s| s.as_str()) == Some("PadFrance") {
+        v["source"] = serde_json::Value::Null;
+    }
+    let mut s: Saved = serde_json::from_value(v).unwrap_or_default();
+    s.custom_profiles = s.custom_profiles.into_iter().map(Preset::sanitized).collect();
+    s
+}
+
 fn open_path(p: &Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(p).spawn();
     #[cfg(target_os = "windows")]
-    let _ = inspecto_core::tools::command("cmd").args(["/C", "start", ""]).arg(p).spawn();
+    // L'Explorateur ouvre le fichier avec son programme par défaut. Pas d'interpréteur de
+    // commandes : un dossier nommé « R&D » y serait lu comme deux commandes.
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
 }
@@ -426,8 +546,10 @@ fn reveal(p: &Path) {
 fn reveal_label(lang: Lang) -> &'static str {
     if cfg!(target_os = "windows") {
         t(lang, "Show in Explorer")
-    } else {
+    } else if cfg!(target_os = "macos") {
         t(lang, "Reveal in Finder")
+    } else {
+        t(lang, "Open folder")
     }
 }
 
@@ -448,6 +570,8 @@ fn setup_style(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
     ctx.set_theme(egui::Theme::Dark);
+    // Cmd + et Cmd − zooment l'image ou la timeline (voir `zoom_shortcuts`), pas toute l'interface.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         // Barres de défilement fines qui prennent leur propre place : posées par-dessus le contenu,
@@ -494,6 +618,8 @@ impl eframe::App for App {
             ignored: self.ignored.clone(),
             formats: Some(self.formats),
             update_dismissed: self.update_dismissed.clone(),
+            lang: Some(self.lang),
+            meters_true_peak: self.meters_true_peak,
         };
         if let Ok(j) = serde_json::to_string(&saved) {
             storage.set_string("inspecto", j);
@@ -502,11 +628,20 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let running = self.shared.lock().unwrap().running;
+        // « Occupé » : une analyse tourne, ou un rapport s'écrit. La liste des fichiers et le
+        // profil ne changent pas pendant ce temps.
+        let running = {
+            let s = self.shared.lock().unwrap();
+            s.running || s.saving
+        };
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if !dropped.is_empty() && !running {
-            self.add(&dropped);
+        if !dropped.is_empty() {
+            if running {
+                self.shared.lock().unwrap().status = t(self.lang, "Files can be added once the analysis is finished").into();
+            } else {
+                self.add(&dropped);
+            }
         }
 
         let report = self.current_report();
@@ -529,6 +664,7 @@ impl eframe::App for App {
                     if icon_button(ui, Icon::Info, t(self.lang, "About inspecto"), true, true) {
                         self.about = true;
                     }
+
                 });
             });
         });
@@ -565,6 +701,7 @@ impl eframe::App for App {
             });
         self.report_window(&ctx);
         self.about_window(&ctx);
+        self.settings_window(&ctx);
         self.update_window(&ctx);
 
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(PAGE).inner_margin(Margin { left: 6, right: 16, top: 4, bottom: 12 })).show(ui, |ui| {
@@ -628,11 +765,12 @@ impl App {
     /// n'est plus proposée.
     fn update_window(&mut self, ctx: &egui::Context) {
         let Some(a) = self.update.lock().unwrap().clone() else { return };
-        if a.version == self.update_dismissed {
+        if a.version == self.update_dismissed || self.update_closed {
             return;
         }
         let lang = self.lang;
-        let mut done = false;
+        // « Télécharger » ferme l'avis pour cette session ; « Annuler » ne le propose plus.
+        let (mut download, mut done) = (false, false);
         egui::Modal::new(egui::Id::NULL.with("update"))
             .frame(egui::Frame::new().fill(RAISE).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
@@ -649,15 +787,62 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(RichText::new(t(lang, "Download")).color(GREEN)).fill(tint(GREEN, 0.15))).clicked() {
                         ctx.open_url(egui::OpenUrl::new_tab(&a.url));
-                        done = true;
+                        download = true;
                     }
                     if ui.button(t(lang, "Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                         done = true;
                     }
                 });
             });
-        if done {
+        if download {
+            self.update_closed = true;
+        } else if done {
             self.update_dismissed = a.version;
+        }
+    }
+
+    /// Réglages généraux, ouverts par la roue dentée du pied de fenêtre.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings {
+            return;
+        }
+        let lang = self.lang;
+        let mut close = false;
+        egui::Modal::new(egui::Id::NULL.with("settings"))
+            .frame(egui::Frame::new().fill(RAISE).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(RichText::new(t(lang, "Settings")).size(16.0).strong());
+                ui.add_space(12.0);
+                section(ui, t(lang, "Language"));
+                ui.add_space(6.0);
+                egui::Frame::new().fill(INS).corner_radius(CornerRadius::same(11)).inner_margin(Margin::same(3)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let seg = ((ui.available_width() - 3.0) / 2.0).floor();
+                        for (l, name) in [(Lang::En, "English"), (Lang::Fr, "Français")] {
+                            let on = self.lang == l;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(seg, 30.0), Sense::click());
+                            if on {
+                                ui.painter().rect_filled(r, CornerRadius::same(8), CARD);
+                            }
+                            let c = if on { TEXT } else if resp.hovered() { TEXT2 } else { TEXT3 };
+                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, name, FontId::proportional(13.0), c);
+                            if resp.clicked() {
+                                self.lang = l;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new(t(lang, "Issue names and reports stay in English.")).size(11.5).color(TEXT4));
+                ui.add_space(14.0);
+                if ui.button(t(lang, "Close")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+            });
+        if close {
+            self.settings = false;
         }
     }
 
@@ -690,7 +875,7 @@ impl App {
                 line(ui, t(lang, "Idea"), "Manuel López (DigitalFrozen)");
                 line(ui, t(lang, "Made by"), "Noar · just edit");
                 line(ui, t(lang, "Licence"), "MIT");
-                line(ui, "FFmpeg", t(lang, "LGPL 2.1, separate programme next to the app"));
+                line(ui, "FFmpeg", t(lang, "LGPL, separate programme next to the app"));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button("GitHub").on_hover_text("github.com/noar-justedit/inspecto").clicked() {
@@ -719,23 +904,24 @@ impl App {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             app_icon(ui.painter(), r);
             ui.label(RichText::new("inspecto").font(logo_font(24.0)).color(TEXT));
+            // Réglages en haut à droite, comme dans les autres applis de Noar.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button_sized(ui, Icon::Settings, t(self.lang, "Settings"), 32.0, false, true, false) {
+                    self.settings = true;
+                }
+            });
         });
     }
 
-    /// Choix du profil, au-dessus du bouton d'analyse : grand sélecteur segmenté (Rushes, Master,
-    /// puis les profils personnels), badge MODIFIÉ quand le profil courant s'en écarte.
+    /// Choix du profil de base, au-dessus du bouton d'analyse : Rushes ou Master. Les presets se
+    /// chargent dans la zone Presets de la colonne des contrôles.
     fn profile_selector(&mut self, ui: &mut egui::Ui, running: bool) {
         let lang = self.lang;
         let mut choose: Option<ProfileSource> = None;
-        let mut delete: Option<usize> = None;
-        let items: Vec<(ProfileSource, String, &str)> = [
+        let items: Vec<(ProfileSource, String, &str)> = vec![
             (ProfileSource::Rushes, t(lang, "Rushes").to_string(), t(lang, "Proxies and camera files: should this shot be reshot?")),
             (ProfileSource::Master, t(lang, "Master").to_string(), t(lang, "Delivery files: is this file deliverable?")),
-        ]
-        .into_iter()
-        .chain(self.custom_profiles.iter().enumerate().map(|(i, p)| (ProfileSource::Custom(i), p.name.clone(), t(lang, "Your profile (right-click to delete)"))))
-        .collect();
-        // Deux crans par ligne : Rushes et Master sur la première, les profils personnels dessous.
+        ];
         let w = ui.available_width();
         for line in items.chunks(2) {
             egui::Frame::new().fill(INS).corner_radius(CornerRadius::same(11)).inner_margin(Margin::same(3)).show(ui, |ui| {
@@ -744,7 +930,11 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let seg = ((w - 6.0 - 3.0) / 2.0).floor();
                     for (src, name, tip) in line {
-                        let on = self.source == *src;
+                        // Un preset chargé allume son profil de base (Rushes ou Master).
+                        let on = match src {
+                            ProfileSource::Rushes => self.profile.kind == inspecto_core::profile::ProfileKind::Rushes,
+                            _ => self.profile.kind == inspecto_core::profile::ProfileKind::Master,
+                        };
                         let sense = if running { Sense::hover() } else { Sense::click() };
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(seg, 34.0), sense);
                         let p = ui.painter();
@@ -755,8 +945,13 @@ impl App {
                         }
                         let c = if on { TEXT } else { TEXT3 };
                         let font = egui::FontId::proportional(14.0);
-                        let label = name.to_uppercase();
-                        let g = p.layout_no_wrap(label, font, c);
+                        // Un nom trop long pour son cran est coupé (points de suspension).
+                        let mut g = p.layout_no_wrap(name.to_uppercase(), font.clone(), c);
+                        if g.size().x > seg - 12.0 {
+                            let mut job = egui::text::LayoutJob::simple_singleline(name.to_uppercase(), font, c);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(seg - 12.0);
+                            g = p.layout_job(job);
+                        }
                         let pos = r.center() - g.size() / 2.0;
                         p.galley(pos, g.clone(), c);
                         if on {
@@ -766,14 +961,6 @@ impl App {
                         if resp.clicked() {
                             choose = Some(*src);
                         }
-                        if let ProfileSource::Custom(i) = src {
-                            resp.context_menu(|ui| {
-                                if ui.button(t(lang, "Delete profile")).clicked() {
-                                    delete = Some(*i);
-                                    ui.close();
-                                }
-                            });
-                        }
                     }
                 });
             });
@@ -782,14 +969,6 @@ impl App {
         if let Some(src) = choose {
             self.source = src;
             self.profile = self.base_profile();
-        }
-        if let Some(i) = delete {
-            self.custom_profiles.remove(i);
-            self.source = match self.source {
-                ProfileSource::Custom(j) if j == i => ProfileSource::Rushes,
-                ProfileSource::Custom(j) if j > i => ProfileSource::Custom(j - 1),
-                s => s,
-            };
         }
     }
 
@@ -817,10 +996,12 @@ impl App {
             });
             ui.add_space(6.0);
             let s = self.shared.lock().unwrap();
-            let (cur, prog, reports) = (s.current, s.progress, s.reports.clone());
+            // Pour la liste, le verdict de chaque fichier suffit (pas de copie des rapports).
+            let (cur, prog, analysing) = (s.current, s.progress, s.running);
+            let reports: Vec<Option<Verdict>> = s.reports.iter().map(|r| r.as_ref().map(|r| r.verdict)).collect();
             drop(s);
             // Place laissée en bas : état, profil, analyse, rapport.
-            let list_h = ui.available_height() - 200.0 - 41.0 * (2 + self.custom_profiles.len()).div_ceil(2) as f32;
+            let list_h = ui.available_height() - 200.0 - 44.0;
             let mut remove = None;
             let mut clicked = None;
             egui::ScrollArea::vertical().max_height(list_h.max(80.0)).show(ui, |ui| {
@@ -839,29 +1020,28 @@ impl App {
                                 if icon_button(ui, Icon::Folder, reveal_label(lang), true, true) {
                                     reveal(f);
                                 }
-                                match reports.get(i).and_then(|r| r.as_ref()) {
-                                    Some(r) => {
-                                        let (l, c) = verdict_style(r.verdict);
+                                if !running && icon_button(ui, Icon::Remove, t(lang, "Remove"), true, true) {
+                                    remove = Some(i);
+                                }
+                                match reports.get(i).copied().flatten() {
+                                    Some(v) => {
+                                        let (l, c) = verdict_style(v);
                                         badge(ui, l, c);
                                     }
-                                    None if running && i == cur => {
+                                    None if analysing && i == cur => {
                                         ui.label(RichText::new(format!("{:.0} %", prog * 100.0)).font(mono(11.0)).color(BLUE));
-                                    }
-                                    None if !running => {
-                                        if icon_button(ui, Icon::Remove, t(lang, "Remove"), true, true) {
-                                            remove = Some(i);
-                                        }
                                     }
                                     None => {}
                                 }
                                 ui.add_space(4.0);
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(egui::Label::new(RichText::new(&name).font(mono(11.5)).color(TEXT)).truncate()).on_hover_text(f.display().to_string());
+                                    // Texte non sélectionnable : un clic sur le nom sélectionne la ligne.
+                                    ui.add(egui::Label::new(RichText::new(&name).font(mono(11.5)).color(TEXT)).truncate().selectable(false)).on_hover_text(f.display().to_string());
                                 });
                             });
                         });
                     });
-                    if resp.interact(Sense::click()).clicked() {
+                    if resp.clicked() {
                         clicked = Some(i);
                     }
                     ui.add_space(4.0);
@@ -888,7 +1068,10 @@ impl App {
                     let label = self.reference.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| t(lang, "No source file").into());
                     ui.label(RichText::new(label).font(mono(11.5)).color(TEXT2)).on_hover_text(t(lang, "Source file used by the comparison check"));
                     if ui.add_enabled(!running, egui::Button::new(t(lang, "Choose source"))).clicked() {
-                        self.reference = rfd::FileDialog::new().pick_file();
+                        // Annuler le choix garde la source déjà choisie.
+                        if let Some(f) = rfd::FileDialog::new().pick_file() {
+                            self.reference = Some(f);
+                        }
                     }
                 });
             }
@@ -901,21 +1084,16 @@ impl App {
                     }
                     ui.add_space(6.0);
                 }
-                self.analyze_buttons(ui, ctx, running);
+                self.analyze_buttons(ui, ctx);
                 ui.add_space(8.0);
                 // De bas en haut : sélecteur de profil, puis son titre et l'état de l'analyse.
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    let h = 22.0 + 41.0 * (2 + self.custom_profiles.len()).div_ceil(2) as f32 + 20.0;
+                    let h = 22.0 + 44.0 + 20.0;
                     ui.add_space((ui.available_height() - h).max(0.0));
                     let st = self.shared.lock().unwrap().status.clone();
                     ui.add(egui::Label::new(RichText::new(st).size(11.5).color(TEXT3)).truncate());
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        section(ui, t(lang, "Profile"));
-                        if self.profile != self.base_profile() {
-                            badge(ui, &t(lang, "modified").to_uppercase(), ORANGE).on_hover_text(t(lang, "Checks or settings differ from the profile"));
-                        }
-                    });
+                    section(ui, t(lang, "Profile"));
                     ui.add_space(4.0);
                     self.profile_selector(ui, running);
                 });
@@ -925,11 +1103,17 @@ impl App {
 
     /// Bouton d'analyse (vert, respire au survol). Pendant l'analyse : Pause ou Reprendre
     /// (orange / vert) et Stop (rouge, respire), comme dans Ingesto.
-    fn analyze_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, running: bool) {
+    fn analyze_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.lang;
         let w = ui.available_width();
         let green_bg = egui::Color32::from_rgb(0x0f, 0x2c, 0x1d);
-        if running {
+        let (analysing, saving) = {
+            let s = self.shared.lock().unwrap();
+            (s.running, s.saving)
+        };
+        if saving {
+            action_button(ui, t(lang, "Saving report…"), TEXT3, INS, w, Breathe::OnHover, false);
+        } else if analysing {
             let paused = self.control.paused();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -943,9 +1127,9 @@ impl App {
                     self.control.set_paused(!paused);
                     self.shared.lock().unwrap().status = if paused { String::new() } else { t(lang, "Analysis paused").into() };
                 }
-                if action_button(ui, t(lang, "Stop"), RED, egui::Color32::from_rgb(0x34, 0x18, 0x19), half, Breathe::Always, true) {
+                if action_button(ui, t(lang, "Stop"), RED, egui::Color32::from_rgb(0x34, 0x18, 0x19), half, Breathe::Always, !self.control.cancelled()) {
                     self.control.cancel();
-                    self.shared.lock().unwrap().status.clear();
+                    self.shared.lock().unwrap().status = t(lang, "Stopping…").into();
                 }
             });
         } else {
@@ -1058,7 +1242,7 @@ impl App {
                 let resp = egui::Frame::new()
                     .fill(fill)
                     .corner_radius(CornerRadius::same(11))
-                    .inner_margin(Margin::symmetric(10, 7))
+                    .inner_margin(Margin::symmetric(10, 4))
                     .multiply_with_opacity(if e.ignored { 0.5 } else { 1.0 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1106,7 +1290,7 @@ impl App {
                         ui.close();
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(-3.0);
             }
             if shown_n == 0 && !r.events.is_empty() {
                 ui.label(RichText::new(t(lang, "No issue matches the filter")).color(TEXT3));
@@ -1119,7 +1303,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 9.0;
                 let st = if self.filter.show_ignored { SwitchState::On } else { SwitchState::Off };
-                if switch(ui, st, false, true, "") {
+                if switch(ui, st, false, true, t(lang, "Show ignored")) {
                     self.filter.show_ignored = !self.filter.show_ignored;
                 }
                 ui.label(RichText::new(format!("{} ({n_ignored})", t(lang, "Show ignored"))).color(TEXT2));
@@ -1130,6 +1314,13 @@ impl App {
         }
         if let Some(i) = ignore {
             self.toggle_ignored(i);
+        }
+        // Un défaut masqué (filtre, « ignorés » cachés) ne reste pas sélectionné.
+        if let Some(i) = self.selected_event {
+            let ignored_now = ignore == Some(i) && !r.events.get(i).is_some_and(|e| e.ignored);
+            if !r.events.get(i).is_some_and(|e| self.filter.visible(e)) || (ignored_now && !self.filter.show_ignored) {
+                self.selected_event = None;
+            }
         }
     }
 
@@ -1148,6 +1339,11 @@ impl App {
                 Action::Seek(f) => {
                     if let Some(p) = self.player.as_mut() {
                         p.seek(f);
+                    }
+                }
+                Action::Scrub(f) => {
+                    if let Some(p) = self.player.as_mut() {
+                        p.scrub(f);
                     }
                 }
                 Action::Select(i) => self.select_event(r, i),

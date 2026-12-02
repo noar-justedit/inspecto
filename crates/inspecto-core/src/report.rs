@@ -29,24 +29,33 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// Extrait l'image `frame` en JPEG de 320 px de large.
-pub fn thumbnail(tools: &Tools, path: &Path, frame: i64, rate: f64) -> Option<Vec<u8>> {
+pub fn thumbnail(tools: &Tools, path: &Path, stream: u32, frame: i64, rate: f64) -> Option<Vec<u8>> {
     // FFmpeg écarte les images dont l'horodatage précède -ss : on vise un peu avant l'image voulue.
     let t = ((frame.max(0) as f64 - 0.25) / rate.max(1.0)).max(0.0);
     let out = crate::tools::command(&tools.ffmpeg)
         .args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &format!("{t:.4}"), "-i"])
         .arg(path)
-        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+        .args(["-map", &format!("0:{stream}"), "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
         .output()
         .ok()?;
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
 
 pub fn add_thumbnails(tools: &Tools, r: &mut FileReport) {
-    let Some(rate) = r.media.as_ref().and_then(|m| m.main_video()).map(|v| v.frame_rate) else { return };
+    add_thumbnails_ctl(tools, r, &crate::control::Control::new());
+}
+
+/// Comme `add_thumbnails`, en s'arrêtant si `ctl` est annulé.
+pub fn add_thumbnails_ctl(tools: &Tools, r: &mut FileReport, ctl: &crate::control::Control) {
+    let Some((stream, rate)) = r.media.as_ref().and_then(|m| m.main_video()).map(|v| (v.index, v.frame_rate)) else { return };
     let path = r.path.clone();
     for e in r.events.iter_mut().filter(|e| e.start_frame >= 0).take(MAX_THUMBS) {
-        let mid = (e.start_frame + e.end_frame) / 2;
-        e.thumbnail = thumbnail(tools, Path::new(&path), mid, rate).map(|j| base64(&j));
+        if ctl.cancelled() {
+            return;
+        }
+        // Un événement regroupé montre sa première occurrence.
+        let (a, b) = e.occurrences.first().copied().unwrap_or((e.start_frame, e.end_frame));
+        e.thumbnail = thumbnail(tools, Path::new(&path), stream, (a + b) / 2, rate).map(|j| base64(&j));
     }
 }
 
@@ -59,11 +68,16 @@ pub fn to_json(reports: &[FileReport]) -> String {
     .unwrap_or_default()
 }
 
+/// Champ CSV. Un texte qui commence par « = + - @ » serait lu comme une formule par un
+/// tableur : il est précédé d'une apostrophe. Les champs à caractères spéciaux sont entre
+/// guillemets.
 fn csv_field(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
+    let formula = s.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let s = if formula { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -81,9 +95,9 @@ pub fn to_csv(reports: &[FileReport]) -> String {
                 r.verdict,
                 e.id,
                 e.severity,
-                e.check,
-                e.tc_in,
-                e.tc_out,
+                csv_field(&e.check),
+                csv_field(&e.tc_in),
+                csv_field(&e.tc_out),
                 e.start_frame,
                 e.end_frame,
                 csv_field(&e.label),
@@ -224,6 +238,10 @@ pub fn to_html(reports: &[FileReport]) -> String {
             let _ = write!(h, "<div class=\"ins\" style=\"margin-top:12px\"><span class=\"badge red\">FAILED</span> {}</div></div>", esc(err));
             continue;
         }
+        if let Some(sp) = &r.spec {
+            let (l, c) = if sp.compliant { ("COMPLIANT", "green") } else { ("NOT COMPLIANT", "red") };
+            let _ = write!(h, "<div class=\"ins\" style=\"margin-top:12px\"><span class=\"badge {c}\">{l}</span> Delivery spec: {} <span class=\"sub\">{}</span></div>", esc(&sp.name), esc(&sp.source));
+        }
         if let Some(m) = &r.media {
             h.push_str("<div class=\"label\">Media</div><div class=\"grid\">");
             let mut kv = |k: &str, v: String| {
@@ -278,18 +296,18 @@ pub fn to_html(reports: &[FileReport]) -> String {
                     let loud = r
                         .loudness
                         .iter()
-                        .find(|l| l.stream == a.index)
-                        .map(|l| format!("{:.1} LUFS, TP {:.1}", l.integrated_lufs, l.true_peak_dbtp))
+                        .find(|l| l.covers(k + 1))
+                        .map(|l| format!("{:.1} LUFS, TP {:.1} dBTP{}", l.integrated_lufs, l.true_peak_dbtp, if l.tracks.contains('-') { format!(" (tracks {})", l.tracks) } else { String::new() }))
                         .unwrap_or_default();
                     let lvl = |x: f64| if chans.is_empty() { String::new() } else if x <= -199.0 { "silent".into() } else { format!("{x:.1} dBFS") };
                     let _ = write!(
                         h,
                         "<tr><td class=\"mono\">{}</td><td class=\"mono\">{} {} Hz {} ch {}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
                         k + 1,
-                        a.codec,
+                        esc(&a.codec),
                         a.sample_rate,
                         a.channels,
-                        a.channel_layout,
+                        esc(&a.channel_layout),
                         lvl(peak),
                         lvl(rms),
                         if chans.is_empty() { String::new() } else { clip.to_string() },
@@ -308,11 +326,11 @@ pub fn to_html(reports: &[FileReport]) -> String {
                 let (sl, sc) = sev_label(e.severity);
                 let img = e.thumbnail.as_ref().map(|b| format!("<img class=\"th\" alt=\"\" src=\"data:image/jpeg;base64,{b}\">")).unwrap_or_default();
                 let tc = if e.start_frame < 0 {
-                    if e.tc_in.is_empty() { "whole file".to_string() } else { e.tc_in.clone() }
+                    if e.tc_in.is_empty() { "whole file".to_string() } else { esc(&e.tc_in) }
                 } else if e.tc_in == e.tc_out {
-                    e.tc_in.clone()
+                    esc(&e.tc_in)
                 } else {
-                    format!("{}<br>{}", e.tc_in, e.tc_out)
+                    format!("{}<br>{}", esc(&e.tc_in), esc(&e.tc_out))
                 };
                 let exp = if e.experimental { " <span class=\"badge blue\">EXPERIMENTAL</span>" } else { "" };
                 let check = profile::def(profile::check_of(&e.check)).map(|d| d.label).unwrap_or("");
@@ -348,6 +366,17 @@ impl Default for Formats {
     fn default() -> Self {
         Formats { html: true, json: true, csv: true, pdf: false }
     }
+}
+
+/// Nom de rapport libre dans `dir` : `stem`, ou `stem 2`, `stem 3`… si un rapport de ce nom
+/// existe déjà dans l'un des formats demandés (un second lot n'écrase pas le premier).
+pub fn free_stem(dir: &Path, stem: &str, f: Formats) -> String {
+    let exts: Vec<&str> = [(f.html, "html"), (f.json, "json"), (f.csv, "csv"), (f.pdf, "pdf")].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+    let taken = |s: &str| exts.iter().any(|e| dir.join(format!("{s}.{e}")).exists());
+    if !taken(stem) {
+        return stem.to_string();
+    }
+    (2..10_000).map(|n| format!("{stem} {n}")).find(|s| !taken(s)).unwrap_or_else(|| stem.to_string())
 }
 
 /// Écrit les formats demandés dans `dir` (`<stem>.html`, `.json`, `.csv`, `.pdf`). Renvoie les
@@ -391,5 +420,47 @@ mod tests {
     fn champ_csv_echappe() {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("x"), "x");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+    }
+
+    #[test]
+    fn formule_csv_neutralisee() {
+        assert_eq!(csv_field("=1+1.mp4"), "'=1+1.mp4");
+        assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_field("-2,5"), "\"'-2,5\"");
+    }
+
+    fn report_with(tc: &str, name: &str) -> FileReport {
+        let ctx = crate::event::TcCtx { base: crate::timecode::TcBase { fps: 25, drop: false }, start: 0, rate: 25.0 };
+        let mut r = FileReport::failed(Path::new(name), ProfileKind::Master, String::new());
+        r.error = None;
+        let mut e = ctx.whole("timecode", Severity::Warning, "Same start timecode", "also: x");
+        e.tc_in = tc.to_string();
+        r.events = vec![e];
+        r
+    }
+
+    #[test]
+    fn html_echappe_le_timecode_et_le_nom() {
+        let h = to_html(&[report_with("<img src=x onerror=alert(1)>", "<b>.mov")]);
+        assert!(!h.contains("<img src=x") && !h.contains("<b>.mov"));
+        assert!(h.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn csv_garde_ses_colonnes_avec_un_timecode_hostile() {
+        let csv = to_csv(&[report_with("x>,=1+1", "a.mov")]);
+        let row = csv.lines().nth(1).unwrap();
+        assert!(row.contains("\"x>,=1+1\""), "{row}");
+    }
+
+    #[test]
+    fn nom_de_rapport_libre() {
+        let dir = crate::tools::TempDir::new("test").unwrap();
+        let f = Formats::default();
+        assert_eq!(free_stem(&dir.0, "r", f), "r");
+        std::fs::write(dir.0.join("r.csv"), "x").unwrap();
+        assert_eq!(free_stem(&dir.0, "r", f), "r 2");
     }
 }

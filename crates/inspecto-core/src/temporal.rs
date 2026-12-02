@@ -514,9 +514,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             detail: format!("mean luma {y:.1}, change in {min:.1} / out {mout:.1}"),
             experimental: false,
             track: None,
+            channel: None,
             thumbnail: None,
             id: 0,
             ignored: false,
+            occurrences: Vec::new(),
         });
     }
 
@@ -543,9 +545,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             detail: format!("mean luma {y:.1}, std dev {sd:.1}, neighbours differ by {sk:.1}"),
             experimental: false,
             track: None,
+            channel: None,
             thumbnail: None,
             id: 0,
             ignored: false,
+            occurrences: Vec::new(),
         });
     }
 
@@ -562,9 +566,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             detail: format!("{} frame(s), mean luma {:.1}", s.end - s.start + 1, s.avg_luma),
             experimental: false,
             track: None,
+            channel: None,
             thumbnail: None,
             id: 0,
             ignored: false,
+            occurrences: Vec::new(),
         });
     }
 
@@ -581,9 +587,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             detail: format!("{} frames, mean luma {:.1}", s.end - s.start + 1, s.avg_luma),
             experimental: false,
             track: None,
+            channel: None,
             thumbnail: None,
             id: 0,
             ignored: false,
+            occurrences: Vec::new(),
         });
     }
 
@@ -625,9 +633,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             ),
             experimental: false,
             track: None,
+            channel: None,
             thumbnail: None,
             id: 0,
             ignored: false,
+            occurrences: Vec::new(),
         });
     }
 
@@ -679,9 +689,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
                     detail: format!("{} jumps, every ~{} frames", chain.len(), base),
                     experimental: true,
                     track: None,
+                    channel: None,
                     thumbnail: None,
                     id: 0,
                     ignored: false,
+                    occurrences: Vec::new(),
                 });
             }
         }
@@ -705,9 +717,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
                 detail: format!("{} identical frames, max difference {:.4}", r.total, r.max_mad),
                 experimental: false,
                 track: None,
+                channel: None,
                 thumbnail: None,
                 id: 0,
                 ignored: false,
+                occurrences: Vec::new(),
             });
         } else {
             let redundant = by_shot
@@ -726,9 +740,11 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
                     detail: format!("{} identical frames, max difference {:.4}", r.total, r.max_mad),
                     experimental: false,
                     track: None,
+                    channel: None,
                     thumbnail: None,
                     id: 0,
                     ignored: false,
+                    occurrences: Vec::new(),
                 });
             }
         }

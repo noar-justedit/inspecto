@@ -13,16 +13,51 @@ pub struct TimelineState {
     pub zoom: f32,
     /// Première image visible.
     pub offset: f64,
+    /// Tête de lecture à l'image d'écran précédente : la vue ne la suit que si elle a bougé.
+    last_playhead: i64,
+    /// Le pointeur est sur la timeline (pour Cmd + et Cmd −).
+    pub hovered: bool,
+    /// Image sous le pointeur, centre du zoom au clavier.
+    hover_frame: Option<f64>,
 }
 
 impl Default for TimelineState {
     fn default() -> Self {
-        TimelineState { zoom: 1.0, offset: 0.0 }
+        TimelineState { zoom: 1.0, offset: 0.0, last_playhead: -1, hovered: false, hover_frame: None }
+    }
+}
+
+pub const MAX_ZOOM: f32 = 256.0;
+
+impl TimelineState {
+    /// Change le zoom en gardant l'image `around` au même endroit de l'écran.
+    pub fn zoom_by(&mut self, factor: f32, around: Option<f64>, total: i64) {
+        let old_span = total.max(1) as f64 / self.zoom as f64;
+        self.zoom = (self.zoom * factor).clamp(1.0, MAX_ZOOM);
+        let span = total.max(1) as f64 / self.zoom as f64;
+        if let Some(f) = around {
+            let k = ((f - self.offset) / old_span).clamp(0.0, 1.0);
+            self.offset = f - k * span;
+        }
+    }
+
+    /// Zoom au clavier ou aux boutons : autour de l'image sous le pointeur, sinon de `playhead`.
+    pub fn zoom_step(&mut self, zoom_in: bool, playhead: i64, total: i64) {
+        let around = self.hover_frame.filter(|_| self.hovered).unwrap_or(playhead as f64);
+        self.zoom_by(if zoom_in { 2.0 } else { 0.5 }, Some(around), total);
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        self.offset = 0.0;
     }
 }
 
 pub enum Action {
+    /// Clic : la tête de lecture va à cette image.
     Seek(i64),
+    /// Glisser : la lecture s'arrête et l'image suit le pointeur.
+    Scrub(i64),
     Select(usize),
     Track(usize),
 }
@@ -44,16 +79,44 @@ pub fn show(
     let mut actions = Vec::new();
     let total = total.max(1);
     let tracks = r.media.as_ref().map(|m| m.audio.len()).unwrap_or(0);
+    // Une ligne par canal : (piste 1.., canal 0.., nom).
+    let channel_lanes: Vec<(usize, usize, String)> = r
+        .media
+        .as_ref()
+        .map(|m| {
+            m.audio
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| {
+                    let n = a.channels.max(1) as usize;
+                    let stereo = n == 2 && (a.channel_layout.is_empty() || a.channel_layout.starts_with("stereo"));
+                    (0..n).map(move |c| {
+                        let name = match (n, stereo) {
+                            (1, _) => format!("A{}", i + 1),
+                            (_, true) => format!("A{} {}", i + 1, if c == 0 { "L" } else { "R" }),
+                            _ => format!("A{} · {}", i + 1, c + 1),
+                        };
+                        (i + 1, c, name)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     ui.horizontal(|ui| {
         section(ui, t(lang, "Timeline"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(ctx.base.format(total)).font(mono(11.5)).color(TEXT3));
-            if ui.add_enabled(st.zoom < 256.0, egui::Button::new("+").min_size(Vec2::splat(24.0))).on_hover_text(t(lang, "Zoom in")).clicked() {
-                st.zoom = (st.zoom * 2.0).min(256.0);
+            // Mêmes boutons que sous l'image (de droite à gauche : FIT, +, −).
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if text_button(ui, "FIT", t(lang, "Show the whole file"), Vec2::new(36.0, 28.0), false) {
+                st.reset_zoom();
             }
-            if ui.add_enabled(st.zoom > 1.0, egui::Button::new("−").min_size(Vec2::splat(24.0))).on_hover_text(t(lang, "Zoom out")).clicked() {
-                st.zoom = (st.zoom / 2.0).max(1.0);
+            if icon_button(ui, Icon::ZoomIn, t(lang, if cfg!(target_os = "macos") { "Zoom in (Cmd + wheel)" } else { "Zoom in (Ctrl + wheel)" }), false, st.zoom < MAX_ZOOM) {
+                st.zoom_by(2.0, Some(playhead as f64), total);
+            }
+            if icon_button(ui, Icon::ZoomOut, t(lang, if cfg!(target_os = "macos") { "Zoom out (Cmd + wheel)" } else { "Zoom out (Ctrl + wheel)" }), false, st.zoom > 1.0) {
+                st.zoom_by(0.5, Some(playhead as f64), total);
             }
         });
     });
@@ -64,12 +127,26 @@ pub fn show(
     let x0 = rect.left() + label_w;
     let x1 = rect.right();
 
-    // Fenêtre visible : suit la tête de lecture quand elle en sort.
+    // Cmd + molette (Ctrl sous Windows) ou pincement : zoom autour de l'image sous le pointeur.
+    st.hovered = resp.hovered();
+    st.hover_frame = None;
+    if let Some(pos) = resp.hover_pos().filter(|p| p.x >= x0) {
+        let span = (total as f64 / st.zoom as f64).max(10.0);
+        let under = st.offset + ((pos.x - x0) / (x1 - x0)) as f64 * span;
+        st.hover_frame = Some(under);
+        let factor = ui.input(|i| i.zoom_delta());
+        if factor != 1.0 {
+            st.zoom_by(factor, Some(under), total);
+        }
+    }
+    // Fenêtre visible : suit la tête de lecture quand elle bouge et sort de la vue. Tant qu'elle
+    // ne bouge pas, on peut faire défiler la timeline loin d'elle.
     let span = (total as f64 / st.zoom as f64).max(10.0);
-    if (playhead as f64) < st.offset || (playhead as f64) > st.offset + span {
+    if playhead != st.last_playhead && ((playhead as f64) < st.offset || (playhead as f64) > st.offset + span) {
         st.offset = playhead as f64 - span * 0.1;
     }
-    if resp.hovered() {
+    st.last_playhead = playhead;
+    if resp.hovered() && !ui.input(|i| i.modifiers.command) {
         let scroll = ui.input(|i| i.smooth_scroll_delta);
         let d = if scroll.x.abs() > 0.0 { scroll.x } else { scroll.y };
         if d != 0.0 {
@@ -100,33 +177,52 @@ pub fn show(
     let row_h = 12.0;
     let ruler_h = 18.0;
     let pic_h = (rows as f32 * row_h + 6.0).max(26.0);
-    let audio_h = if tracks > 0 { ((rect.height() - pic_h - ruler_h - 6.0 * (tracks as f32 + 1.0)) / tracks as f32).max(12.0) } else { 0.0 };
+    // Les canaux d'une même piste sont serrés (2 px), les pistes séparées de 6 px.
+    let (gap_track, gap_channel) = (6.0, 2.0);
+    let n_lanes = channel_lanes.len();
+    let gaps = gap_track * (tracks as f32 + 1.0) + gap_channel * n_lanes.saturating_sub(tracks) as f32;
+    let audio_h = if n_lanes > 0 { ((rect.height() - pic_h - ruler_h - gaps) / n_lanes as f32).max(12.0) } else { 0.0 };
     let p = ui.painter_at(rect.expand(6.0));
 
+    // lanes[0] : piste Image ; ensuite un canal par ligne, dans l'ordre de `channel_lanes`.
     let mut lanes: Vec<Rect> = Vec::new();
     let mut y = rect.top();
-    for i in 0..=tracks {
-        let h = if i == 0 { pic_h } else { audio_h };
-        let lr = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + h));
+    let lr = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + pic_h));
+    p.rect_filled(lr, CornerRadius::same(8), INS);
+    p.text(Pos2::new(rect.left(), lr.center().y), Align2::LEFT_CENTER, t(lang, "Picture"), egui::FontId::proportional(11.5), TEXT3);
+    lanes.push(lr);
+    y += pic_h + gap_track;
+    for (k, (tk, _, name)) in channel_lanes.iter().enumerate() {
+        let lr = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + audio_h));
         p.rect_filled(lr, CornerRadius::same(8), INS);
-        let name = if i == 0 { t(lang, "Picture").to_string() } else { format!("{} {}", t(lang, "Audio"), i) };
-        let label_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(x0 - 4.0, y + h));
-        let listening = i > 0 && i - 1 == track;
-        p.text(label_rect.left_center(), Align2::LEFT_CENTER, name, egui::FontId::proportional(11.5), if listening { TEXT } else { TEXT3 });
-        if i > 0 {
-            let lresp = ui.interact(label_rect, ui.scope_id().with(("lane", i)), Sense::click()).on_hover_text(t(lang, "Listen to this track"));
-            if lresp.clicked() {
-                actions.push(Action::Track(i - 1));
-            }
+        let label_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(x0 - 4.0, y + audio_h));
+        let listening = tk - 1 == track;
+        p.text(label_rect.left_center(), Align2::LEFT_CENTER, name, mono(11.0), if listening { TEXT } else { TEXT3 });
+        let lresp = ui.interact(label_rect, ui.scope_id().with(("lane", k)), Sense::click()).on_hover_text(t(lang, "Listen to this track"));
+        if lresp.clicked() {
+            actions.push(Action::Track(tk - 1));
         }
         lanes.push(lr);
-        y += h + 6.0;
+        let last_of_track = channel_lanes.get(k + 1).is_none_or(|n| n.0 != *tk);
+        y += audio_h + if last_of_track { gap_track } else { gap_channel };
     }
+    // Rectangle d'un défaut audio : la ligne de son canal, ou toutes les lignes de sa piste.
+    let audio_rect = |tk: u32, ch: Option<u32>| -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for (k, (t2, c, _)) in channel_lanes.iter().enumerate() {
+            if *t2 == tk as usize && ch.is_none_or(|ch| ch as usize == c + 1) {
+                out = Some(out.map_or(lanes[k + 1], |o| o.union(lanes[k + 1])));
+            }
+        }
+        out
+    };
 
-    // Formes d'onde (crête par 100 ms, échelle en dB sur 60 dB).
-    for (k, lr) in lanes.iter().enumerate().skip(1) {
-        let Some(w) = r.waveforms.iter().find(|w| w.track as usize == k) else { continue };
-        if w.peaks.is_empty() {
+    // Formes d'onde (crête par 100 ms, échelle en dB sur 60 dB), une par canal.
+    for (k, (tk, c, _)) in channel_lanes.iter().enumerate() {
+        let lr = &lanes[k + 1];
+        let Some(w) = r.waveforms.iter().find(|w| w.track as usize == *tk) else { continue };
+        let peaks = w.channel_peaks.get(*c).unwrap_or(&w.peaks);
+        if peaks.is_empty() {
             continue;
         }
         let cols = (lr.width() / 2.0) as usize;
@@ -134,11 +230,11 @@ pub fn show(
             let fa = st.offset + span * c as f64 / cols as f64;
             let fb = st.offset + span * (c + 1) as f64 / cols as f64;
             let wa = ((fa / ctx.rate) / w.window_s) as usize;
-            let wb = (((fb / ctx.rate) / w.window_s) as usize).max(wa + 1).min(w.peaks.len());
-            if wa >= w.peaks.len() {
+            let wb = (((fb / ctx.rate) / w.window_s) as usize).max(wa + 1).min(peaks.len());
+            if wa >= peaks.len() {
                 break;
             }
-            let pk = w.peaks[wa..wb].iter().fold(0f32, |m, v| m.max(*v));
+            let pk = peaks[wa..wb].iter().fold(0f32, |m, v| m.max(*v));
             let dbv = if pk > 1e-6 { 20.0 * pk.log10() } else { -120.0 };
             let level = ((dbv + 60.0) / 60.0).clamp(0.0, 1.0);
             let col = if pk >= 0.999 {
@@ -160,11 +256,10 @@ pub fn show(
         if !shown(i) || e.start_frame < 0 || (e.end_frame as f64) < st.offset || (e.start_frame as f64) > st.offset + span {
             continue;
         }
-        let lane = match e.track {
-            Some(tk) if (tk as usize) <= tracks => tk as usize,
-            _ => 0,
+        let (lane, lr) = match e.track.and_then(|tk| audio_rect(tk, e.channel)) {
+            Some(lr) => (1, lr),
+            None => (0, lanes[0]),
         };
-        let lr = lanes[lane];
         // Un défaut ignoré reste visible, en gris.
         let c = if e.ignored { TEXT4 } else { crate::severity_style(e.severity).1 };
         let xa = fx(e.start_frame as f64).max(x0);
@@ -178,7 +273,17 @@ pub fn show(
         } else {
             Rect::from_min_max(Pos2::new(xa, lr.top()), Pos2::new(xb, lr.bottom()))
         };
-        if lane == 0 {
+        if !e.occurrences.is_empty() {
+            // Défaut regroupé : la plage en fond léger, chaque occurrence en plein.
+            p.rect_filled(mr, CornerRadius::same(3), tint(c, if sel { 0.3 } else { 0.16 }));
+            for &(a, b) in &e.occurrences {
+                let oa = fx(a as f64).max(x0);
+                let ob = fx((b + 1) as f64).min(x1).max(oa + 2.0);
+                if ob > x0 && oa < x1 {
+                    p.rect_filled(Rect::from_min_max(Pos2::new(oa, mr.top()), Pos2::new(ob, mr.bottom())), CornerRadius::same(2), if lane == 0 { c } else { tint(c, 0.5) });
+                }
+            }
+        } else if lane == 0 {
             p.rect_filled(mr, CornerRadius::same(3), if sel { c } else { tint(c, 0.8) });
         } else {
             p.rect_filled(mr, CornerRadius::same(3), tint(c, if sel { 0.4 } else { 0.22 }));
@@ -248,9 +353,10 @@ pub fn show(
         if let Some(pos) = resp.interact_pointer_pos() {
             if pos.x >= x0 {
                 let frame = xf(pos.x).clamp(0, total - 1);
-                let hit = if resp.clicked() { issue_at(r, visible, &lanes, tracks, pos, frame) } else { None };
+                let hit = if resp.clicked() { issue_at(r, visible, &lanes[0], &audio_rect, pos, frame) } else { None };
                 actions.push(match hit {
                     Some(i) => Action::Select(i),
+                    None if resp.dragged() => Action::Scrub(frame),
                     None => Action::Seek(frame),
                 });
             }
@@ -261,12 +367,10 @@ pub fn show(
 
 /// Défaut dont la durée contient `frame`. Priorité à la piste sous le pointeur, puis à
 /// n'importe quelle piste ; entre plusieurs candidats, le plus court (le plus précis).
-fn issue_at(r: &FileReport, visible: &[bool], lanes: &[Rect], tracks: usize, pos: Pos2, frame: i64) -> Option<usize> {
-    let lane_of = |i: usize| match r.events[i].track {
-        Some(tk) if (tk as usize) <= tracks => tk as usize,
-        _ => 0,
-    };
-    let under = lanes.iter().position(|l| pos.y >= l.top() && pos.y <= l.bottom());
+fn issue_at(r: &FileReport, visible: &[bool], picture: &Rect, audio_rect: &dyn Fn(u32, Option<u32>) -> Option<Rect>, pos: Pos2, frame: i64) -> Option<usize> {
+    // Ligne (ou groupe de lignes) d'un défaut : sa piste audio et son canal, sinon la piste Image.
+    let rect_of = |i: usize| r.events[i].track.and_then(|tk| audio_rect(tk, r.events[i].channel)).unwrap_or(*picture);
+    let inside = |l: Rect| pos.y >= l.top() && pos.y <= l.bottom();
     let covering: Vec<usize> = (0..r.events.len())
         .filter(|&i| {
             let e = &r.events[i];
@@ -274,6 +378,6 @@ fn issue_at(r: &FileReport, visible: &[bool], lanes: &[Rect], tracks: usize, pos
         })
         .collect();
     let shortest = |v: Vec<usize>| v.into_iter().min_by_key(|&i| r.events[i].end_frame - r.events[i].start_frame);
-    let on_lane: Vec<usize> = covering.iter().copied().filter(|&i| Some(lane_of(i)) == under).collect();
+    let on_lane: Vec<usize> = covering.iter().copied().filter(|&i| inside(rect_of(i))).collect();
     if on_lane.is_empty() { shortest(covering) } else { shortest(on_lane) }
 }

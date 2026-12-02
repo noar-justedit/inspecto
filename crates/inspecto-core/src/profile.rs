@@ -44,6 +44,7 @@ const fn c(
 pub const CATALOG: &[CheckDef] = &[
     c("decode", "File", "Decoding errors", "Erreurs de décodage", "Reads every frame and flags decoding errors or a file shorter than announced.", "Lit chaque image et signale les erreurs de décodage ou un fichier plus court qu'annoncé.", false, true, true),
     c("stream", "File", "Bitrate and frame types", "Débit et types d'image", "Bitrate second by second, and I/P/B frame types for long-GOP codecs.", "Débit seconde par seconde, et types d'image I/P/B pour les codecs à GOP.", false, true, true),
+    c("spec", "File", "Delivery specification", "Spécifications de livraison", "Compares the file with the delivery spec of the profile: container, picture format, codec, audio layout.", "Compare le fichier à la spec de livraison du profil : conteneur, format d'image, codec, pistes audio.", false, false, false),
     c("timecode", "File", "Timecode consistency", "Cohérence du timecode", "Missing or invalid start timecode, drop-frame mismatch, duplicate files.", "TC de départ absent ou invalide, drop-frame incohérent, fichiers en double.", false, true, true),
     c("temporal", "Motion", "Repeated frames, freezes, cadence", "Images répétées, figées, cadence", "Frames identical to the previous one: freezes, 24-in-25 cadence, retimes.", "Images identiques à la précédente : arrêts sur image, cadence 24 dans 25, retimes.", false, true, true),
     c("single", "Motion", "Isolated frames and flashes", "Images isolées et flashs", "One frame unlike both neighbours: black, white, flat colour or foreign.", "Une image différente de ses deux voisines : noire, blanche, unie ou étrangère.", false, true, true),
@@ -56,6 +57,7 @@ pub const CATALOG: &[CheckDef] = &[
     c("bw", "Picture", "Black and white sections", "Passages en noir et blanc", "Sections without any colour information.", "Passages sans aucune information de couleur.", false, false, true),
     c("log", "Picture", "Log look (missing LUT?)", "Aspect log (LUT manquante ?)", "Flat, low-contrast, desaturated picture: log footage without a LUT?", "Image plate, peu contrastée et désaturée : rush log sans LUT ?", false, true, false),
     c("borders", "Picture", "Black borders, letterbox, rotation", "Bords noirs, letterbox, rotation", "Black edges from scaling, repositioning, letterbox or a slight rotation.", "Bords noirs dus à une mise à l'échelle, un recadrage, un letterbox ou une légère rotation.", false, false, true),
+    c("letterbox", "Picture", "Letterbox size changes", "Variation de letterbox", "Black bars whose size changes during the programme (misplaced scope bars).", "Bandes noires dont la taille change en cours de programme (barres scope mal placées).", true, false, true),
     // Utile sur des transferts de bandes ; bruyant sur du graphisme (aplats) : décoché par défaut.
     c("vrep", "Picture", "Repeated lines (tape transfers)", "Lignes répétées (transferts de bandes)", "Lines identical to their neighbour: tape dropouts or line doubling.", "Lignes identiques à leur voisine : pertes de bande ou doublement de lignes.", false, false, false),
     c("sharpness", "Picture", "Loss of focus", "Perte de netteté", "Sharpness drop within a shot, or a take softer than the other takes.", "Netteté qui chute dans un plan, ou prise plus molle que les autres.", true, true, false),
@@ -64,7 +66,8 @@ pub const CATALOG: &[CheckDef] = &[
     c("silence", "Audio", "Silence and muted tracks", "Silences et pistes muettes", "Long silences, and tracks with no signal at all.", "Longs silences, et pistes sans aucun signal.", false, true, true),
     c("dropouts", "Audio", "Audio dropouts", "Coupures audio", "Short holes (100 to 500 ms) in a signal present before and after.", "Trous courts (100 à 500 ms) dans un signal présent avant et après.", false, true, true),
     c("phase", "Audio", "Phase (stereo)", "Phase (stéréo)", "Left and right channels in opposition for 2 seconds or more.", "Canaux gauche et droit en opposition pendant au moins 2 secondes.", false, false, true),
-    c("loudness", "Audio", "Loudness (EBU R128)", "Loudness (EBU R128)", "Integrated loudness, range and true peak against the EBU R128 target.", "Loudness intégrée, plage et true peak par rapport à la cible EBU R128.", false, false, true),
+    c("true_peak", "Audio", "True peak", "True peak", "Inter-sample peaks above the limit, located on the timeline (4x oversampling, ITU-R BS.1770).", "Crêtes inter-échantillons au-dessus de la limite, situées sur la timeline (suréchantillonnage 4x, ITU-R BS.1770).", false, false, true),
+    c("loudness", "Audio", "Loudness", "Loudness", "Integrated loudness, range and short-term against the chosen standard (ITU-R BS.1770 measurement).", "Loudness intégrée, plage et short-term par rapport à la norme choisie (mesure ITU-R BS.1770).", false, false, true),
     c("tone", "Audio", "Test tone", "Son seul (bip, mire)", "A steady sine tone (line-up beep, bars and tone).", "Son sinusoïdal stable (bip de calage, mire et 1 kHz).", false, false, true),
     c("compare", "Reference", "Compare with source file", "Comparaison avec la source", "Picture difference with a source file, frame by frame (PSNR, SSIM).", "Différence d'image avec un fichier source, image par image (PSNR, SSIM).", false, false, false),
 ];
@@ -130,8 +133,7 @@ const fn pd(
 use Sense::{Fixed, Higher, Lower};
 use Step::{Add, Mul};
 
-/// Tous les réglages, dans l'ordre d'affichage. Valeurs par défaut = celles des versions
-/// précédentes (vérifié par le test `reglages_par_defaut_inchanges`).
+/// Tous les réglages, dans l'ordre d'affichage.
 pub const PARAMS: &[ParamDef] = &[
     pd("temporal.tolerance", "temporal", "Difference tolerance", "Tolérance de différence", "%", 0, (10.0, 1000.0), (100.0, 100.0), Higher, Mul(1.5)),
     pd("temporal.hold_frames", "temporal", "Minimum hold", "Arrêt sur image minimal", "frames", 0, (2.0, 250.0), (5.0, 5.0), Lower, Mul(1.5)),
@@ -159,8 +161,13 @@ pub const PARAMS: &[ParamDef] = &[
     pd("phase.correlation", "phase", "Correlation below", "Corrélation sous", "", 2, (-1.0, 0.9), (-0.3, -0.3), Higher, Add(0.15)),
     pd("phase.min_s", "phase", "Minimum duration", "Durée minimale", "s", 1, (0.5, 60.0), (2.0, 2.0), Lower, Mul(2.0)),
     pd("loudness.target", "loudness", "Target", "Cible", "LUFS", 1, (-40.0, -5.0), (-23.0, -23.0), Fixed, Add(0.0)),
-    pd("loudness.tolerance", "loudness", "Tolerance", "Tolérance", "LU", 1, (0.1, 10.0), (1.0, 1.0), Lower, Mul(2.0)),
-    pd("loudness.true_peak", "loudness", "True peak max", "True peak max", "dBTP", 1, (-10.0, 0.0), (-1.0, -1.0), Fixed, Add(0.0)),
+    pd("loudness.tolerance", "loudness", "Tolerance", "Tolérance", "LU", 1, (0.1, 10.0), (1.0, 1.0), Fixed, Add(0.0)),
+    pd("loudness.short_term_max", "loudness", "Short-term max (0 = off)", "Short-term max (0 = aucun)", "LUFS", 1, (-40.0, 0.0), (0.0, 0.0), Fixed, Add(0.0)),
+    pd("loudness.lra_max", "loudness", "LRA max (0 = off)", "LRA max (0 = aucun)", "LU", 0, (0.0, 50.0), (0.0, 0.0), Fixed, Add(0.0)),
+    pd("loudness.lra_min", "loudness", "LRA advised min (0 = off)", "LRA min conseillé (0 = aucun)", "LU", 0, (0.0, 20.0), (0.0, 0.0), Fixed, Add(0.0)),
+    pd("true_peak.max", "true_peak", "True peak max", "True peak max", "dBTP", 1, (-10.0, 0.0), (-2.0, -2.0), Fixed, Add(0.0)),
+    pd("letterbox.tolerance", "letterbox", "Bar size change above", "Écart de taille au-dessus de", "px", 0, (2.0, 200.0), (4.0, 4.0), Lower, Mul(2.0)),
+    pd("letterbox.min_s", "letterbox", "Minimum duration", "Durée minimale", "s", 2, (0.04, 60.0), (0.2, 0.2), Lower, Mul(2.0)),
     pd("tone.min_s", "tone", "Minimum duration", "Durée minimale", "s", 1, (0.2, 60.0), (1.0, 1.0), Lower, Mul(2.0)),
     pd("compare.psnr", "compare", "PSNR below", "PSNR sous", "dB", 1, (10.0, 80.0), (35.0, 35.0), Higher, Add(5.0)),
 ];
@@ -229,6 +236,13 @@ pub struct Profile {
     /// Réglages modifiés (identifiant → valeur). Un réglage absent vaut sa valeur par défaut.
     #[serde(default)]
     pub values: BTreeMap<String, f64>,
+    /// Norme de loudness choisie (identifiant de `loudness::STANDARDS`). Elle ne vaut que tant
+    /// que les réglages ont les valeurs de la norme (voir `standard`).
+    #[serde(default)]
+    pub standard: Option<String>,
+    /// Spec de livraison comparée au fichier par le contrôle « spec ».
+    #[serde(default)]
+    pub spec: Option<crate::spec::DeliverySpec>,
 }
 
 impl Profile {
@@ -241,7 +255,44 @@ impl Profile {
             })
             .map(|d| d.id.to_string())
             .collect();
-        Profile { kind, enabled, values: BTreeMap::new() }
+        Profile { kind, enabled, values: BTreeMap::new(), standard: None, spec: None }
+    }
+
+    /// Remplit les réglages de loudness et de true peak avec les valeurs d'une norme.
+    pub fn apply_standard(&mut self, id: &str) {
+        let Some(s) = crate::loudness::standard(id) else { return };
+        for (k, v) in crate::loudness::values(s) {
+            self.set_value(k, v);
+        }
+        self.standard = Some(id.to_string());
+    }
+
+    /// Norme en vigueur : celle choisie, tant qu'aucun de ses réglages n'a été modifié.
+    pub fn standard(&self) -> Option<&'static crate::loudness::Standard> {
+        let s = crate::loudness::standard(self.standard.as_deref()?)?;
+        crate::loudness::values(s).iter().all(|(k, v)| (self.v(k) - v).abs() < 1e-9).then_some(s)
+    }
+
+    /// Règles de loudness pour un programme de `duration_s` secondes.
+    pub fn loudness_rules(&self, duration_s: f64) -> crate::loudness::Rules {
+        let opt = |id: &str| Some(self.v(id)).filter(|v| *v != 0.0);
+        let standard = self.standard();
+        let mut r = crate::loudness::Rules {
+            target: self.v("loudness.target"),
+            tolerance: self.v("loudness.tolerance"),
+            ceiling: false,
+            short_term_max: opt("loudness.short_term_max"),
+            lra_max: opt("loudness.lra_max"),
+            lra_min: opt("loudness.lra_min"),
+            standard,
+        };
+        if let Some(sf) = standard.and_then(|s| s.short_form).filter(|sf| duration_s <= sf.max_s) {
+            r.ceiling = true;
+            r.short_term_max = Some(sf.short_term_max);
+            r.lra_max = None;
+            r.lra_min = None;
+        }
+        r
     }
 
     pub fn on(&self, id: &str) -> bool {
@@ -265,6 +316,9 @@ impl Profile {
     /// Change un réglage (borné, arrondi). La valeur par défaut n'est pas stockée.
     pub fn set_value(&mut self, id: &str, v: f64) {
         let Some(d) = param(id) else { return };
+        if !v.is_finite() {
+            return;
+        }
         let v = d.round(v.clamp(d.min, d.max));
         if (v - d.default_for(self.kind)).abs() < 1e-9 {
             self.values.remove(id);
@@ -346,10 +400,28 @@ mod tests {
         assert_eq!(p.sensitivity("silence"), Sensitivity::Custom);
         p.set_sensitivity("silence", Sensitivity::Normal);
         assert!(p.values.is_empty());
-        // Une cible de norme ne bouge pas avec la sensibilité.
+        // Les valeurs d'une norme ne bougent pas avec la sensibilité.
         p.set_sensitivity("loudness", Sensitivity::Low);
-        assert_eq!(p.v("loudness.target"), -23.0);
-        assert!(p.v("loudness.tolerance") > 1.0);
+        assert_eq!((p.v("loudness.target"), p.v("loudness.tolerance")), (-23.0, 1.0));
+    }
+
+    #[test]
+    fn norme_de_loudness() {
+        let mut p = Profile::new(ProfileKind::Master);
+        assert!(p.standard().is_none());
+        p.apply_standard("atsc_a85");
+        assert_eq!((p.v("loudness.target"), p.v("loudness.tolerance"), p.v("true_peak.max")), (-24.0, 2.0, -2.0));
+        assert_eq!(p.standard().map(|s| s.id), Some("atsc_a85"));
+        // Un réglage modifié : la norme ne s'applique plus (« personnalisé »).
+        p.set_value("loudness.target", -20.0);
+        assert!(p.standard().is_none());
+    }
+
+    #[test]
+    fn valeur_non_finie_refusee() {
+        let mut p = Profile::new(ProfileKind::Master);
+        p.set_value("legal.ratio", f64::NAN);
+        assert_eq!(p.v("legal.ratio"), 1.0);
     }
 
     #[test]

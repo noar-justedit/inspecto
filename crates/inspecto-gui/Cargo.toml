@@ -13,7 +13,6 @@ inspecto-core = { path = "../inspecto-core" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 cpal = "0.18"
 rfd = "0.18"
-sys-locale = "0.3"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

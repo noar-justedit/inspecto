@@ -6,3 +6,4 @@
 .DS_Store
 *.frames.csv
 inspecto_report.*
+/vendor/*.part

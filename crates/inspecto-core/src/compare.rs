@@ -3,6 +3,7 @@
 //! Les deux fichiers sont lus depuis leur première image et mis à la définition du fichier
 //! analysé. Ils doivent donc commencer sur la même image : aucun recalage automatique.
 
+use crate::control::Control;
 use crate::event::{runs, Event, Severity, TcCtx};
 use crate::tools::Tools;
 use serde::Serialize;
@@ -24,27 +25,30 @@ fn values(txt: &str, key: &str) -> Vec<f64> {
         .collect()
 }
 
-pub fn compare(tools: &Tools, path: &Path, reference: &Path, w: u32, h: u32, psnr_min: f64, ctx: &TcCtx) -> anyhow::Result<(Vec<Event>, CompareSummary)> {
-    let tmp = std::env::temp_dir().join(format!("inspecto-cmp-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp)?;
+pub fn compare(tools: &Tools, path: &Path, reference: &Path, w: u32, h: u32, psnr_min: f64, ctx: &TcCtx, ctl: &Control) -> anyhow::Result<(Vec<Event>, CompareSummary)> {
+    let tmp = crate::tools::TempDir::new("cmp")?;
     let graph = format!(
         "[0:v:0]setpts=PTS-STARTPTS,format=yuv444p10le,split[a1][a2];\
          [1:v:0]setpts=PTS-STARTPTS,scale={w}:{h}:flags=bicubic,format=yuv444p10le,split[b1][b2];\
          [a1][b1]psnr=stats_file=psnr.log[p];[a2][b2]ssim=stats_file=ssim.log[s]"
     );
-    let st = crate::tools::command(&tools.ffmpeg)
-        .current_dir(&tmp)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .arg("-i")
-        .arg(reference)
+    let mut child = crate::tools::command(&tools.ffmpeg)
+        .current_dir(&tmp.0)
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-noautorotate", "-i"])
+        .arg(crate::tools::absolute(path))
+        .args(["-noautorotate", "-i"])
+        .arg(crate::tools::absolute(reference))
         .args(["-filter_complex", &graph, "-map", "[p]", "-f", "null", "-", "-map", "[s]", "-f", "null", "-"])
-        .status()?;
-    let psnr = values(&std::fs::read_to_string(tmp.join("psnr.log")).unwrap_or_default(), "psnr_y:");
-    let ssim = values(&std::fs::read_to_string(tmp.join("ssim.log")).unwrap_or_default(), "All:");
-    let _ = std::fs::remove_dir_all(&tmp);
-    if !st.success() && psnr.is_empty() {
-        anyhow::bail!("comparaison impossible");
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let err_thread = crate::tools::collect_stderr(child.stderr.take().unwrap(), 20);
+    let Some(st) = crate::tools::wait_or_kill(&mut child, ctl)? else { anyhow::bail!("cancelled") };
+    let errors = err_thread.join().unwrap_or_default();
+    let psnr = values(&std::fs::read_to_string(tmp.0.join("psnr.log")).unwrap_or_default(), "psnr_y:");
+    let ssim = values(&std::fs::read_to_string(tmp.0.join("ssim.log")).unwrap_or_default(), "All:");
+    if !st.success() || psnr.is_empty() {
+        anyhow::bail!("{}", errors.first().cloned().unwrap_or_else(|| "no frame compared".into()));
     }
     let low: Vec<i64> = psnr.iter().enumerate().filter(|(_, v)| **v < psnr_min).map(|(i, _)| i as i64).collect();
     let ev = runs(&low, 2)
@@ -59,9 +63,9 @@ pub fn compare(tools: &Tools, path: &Path, reference: &Path, w: u32, h: u32, psn
     let summary = CompareSummary {
         reference: reference.display().to_string(),
         psnr_y_avg: avg(&psnr),
-        psnr_y_min: psnr.iter().cloned().fold(f64::MAX, f64::min),
+        psnr_y_min: psnr.iter().cloned().fold(f64::INFINITY, f64::min),
         ssim_avg: avg(&ssim),
-        ssim_min: ssim.iter().cloned().fold(f64::MAX, f64::min),
+        ssim_min: if ssim.is_empty() { 0.0 } else { ssim.iter().cloned().fold(f64::INFINITY, f64::min) },
         frames: psnr.len(),
     };
     Ok((ev, summary))

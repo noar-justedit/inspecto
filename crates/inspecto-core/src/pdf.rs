@@ -43,6 +43,26 @@ fn text(s: impl Into<String>, style: Style) -> Paragraph {
 }
 
 /// Décode le base64 standard (vignettes du rapport).
+/// genpdf ne coupe pas un mot plus large que sa cellule (la cellule reste vide) : on insère un
+/// espace tous les `max` caractères dans les mots trop longs (noms de fichiers sans espace).
+fn breakable(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut run = 0;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            run = 0;
+        } else {
+            run += 1;
+            if run > max {
+                out.push(' ');
+                run = 1;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn unbase64(s: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         Some(match c {
@@ -127,7 +147,7 @@ pub fn to_pdf(reports: &[FileReport]) -> anyhow::Result<Vec<u8>> {
             .and_then(|m| m.main_video().map(|v| format!("{} {} {}x{} {:.3} fps", v.codec, v.profile, v.width, v.height, v.frame_rate)))
             .unwrap_or_default();
         t.row()
-            .element(cell(text(r.name.clone(), Style::new())))
+            .element(cell(text(breakable(&r.name, 24), Style::new())))
             .element(cell(text(vl, Style::new().bold().with_color(vc))))
             .element(cell(text(r.count(Severity::Error).to_string(), Style::new())))
             .element(cell(text(r.count(Severity::Warning).to_string(), Style::new())))
@@ -142,9 +162,16 @@ pub fn to_pdf(reports: &[FileReport]) -> anyhow::Result<Vec<u8>> {
         doc.push(Break::new(2.0));
         let (vl, vc) = verdict_style(r.verdict);
         let mut title = Paragraph::default();
-        title.push_styled(r.name.clone(), Style::new().bold().with_font_size(13).with_color(DARK));
+        title.push_styled(breakable(&r.name, 48), Style::new().bold().with_font_size(13).with_color(DARK));
         title.push_styled(format!("   {vl}"), Style::new().bold().with_font_size(10).with_color(vc));
         doc.push(title);
+        if let Some(sp) = &r.spec {
+            let (l, c) = if sp.compliant { ("COMPLIANT", verdict_style(Verdict::Ok).1) } else { ("NOT COMPLIANT", verdict_style(Verdict::Problem).1) };
+            let mut line = Paragraph::default();
+            line.push_styled(format!("Delivery spec: {}   ", sp.name), Style::new().with_color(DARK));
+            line.push_styled(l, Style::new().bold().with_color(c));
+            doc.push(line);
+        }
         if let Some(m) = &r.media {
             let tc = m.start_tc.clone().unwrap_or_else(|| "-".into());
             doc.push(text(format!("{:.2} s · TC {tc} · {:.1} MB", m.duration_s, m.size_bytes as f64 / 1e6), Style::new().with_color(GREY)));
@@ -184,7 +211,7 @@ pub fn to_pdf(reports: &[FileReport]) -> anyhow::Result<Vec<u8>> {
                 }
             }
             let mut issue = Paragraph::default();
-            issue.push_styled(e.label.clone(), dim(Style::new().bold()));
+            issue.push_styled(breakable(&e.label, 40), dim(Style::new().bold()));
             if e.experimental {
                 issue.push_styled("  EXPERIMENTAL", Style::new().bold().with_font_size(7).with_color(BLUE));
             }
@@ -200,7 +227,7 @@ pub fn to_pdf(reports: &[FileReport]) -> anyhow::Result<Vec<u8>> {
             let mut col = LinearLayout::vertical();
             col.push(issue);
             if !e.detail.is_empty() {
-                col.push(text(e.detail.clone(), dim(Style::new().with_font_size(8))));
+                col.push(text(breakable(&e.detail, 48), dim(Style::new().with_font_size(8))));
             }
             col.push(text(check, Style::new().with_font_size(7).with_color(GREY)));
             row.push_element(PaddedElement::new(col, 1.5));
@@ -234,5 +261,14 @@ mod tests {
         let r = FileReport::failed(std::path::Path::new("a.mov"), ProfileKind::Rushes, "unreadable".into());
         let pdf = to_pdf(&[r]).unwrap();
         assert!(pdf.starts_with(b"%PDF"));
+    }
+}
+
+#[cfg(test)]
+mod breakable_tests {
+    #[test]
+    fn mot_long_coupe() {
+        assert_eq!(super::breakable("abcdefgh ij", 3), "abc def gh ij");
+        assert_eq!(super::breakable("court", 24), "court");
     }
 }

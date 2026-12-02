@@ -4,8 +4,9 @@
 //! les seuils de noir des détecteurs. Les erreurs de décodage écrites par FFmpeg sont relevées.
 
 use crate::control::Control;
+use crate::probe::VideoStream;
 use crate::tools::Tools;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -14,39 +15,37 @@ pub struct DecodeReport {
     pub errors: Vec<String>,
 }
 
-/// Décode le premier flux vidéo et appelle `on_frame(index, luma)` pour chaque image.
+/// Nombre maximal de messages d'erreur de FFmpeg gardés par passe.
+pub const MAX_ERRORS: usize = 200;
+
+/// Décode le flux vidéo `v` et appelle `on_frame(index, luma)` pour chaque image.
 pub fn for_each_gray_frame(
     tools: &Tools,
     path: &Path,
-    width: u32,
-    height: u32,
+    container: &str,
+    v: &VideoStream,
     ctl: &Control,
     mut on_frame: impl FnMut(u64, &[u8]),
 ) -> anyhow::Result<DecodeReport> {
+    let size = v.width as usize * v.height as usize;
+    anyhow::ensure!(size > 0, "video stream without dimensions");
     let mut child = crate::tools::command(&tools.ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-ignore_chapters", "1", "-i"])
+        .args(crate::tools::input_opts(container))
+        .arg("-i")
         .arg(path)
-        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "format=gray"])
+        .args(["-map", &format!("0:{}", v.index), "-an", "-sn", "-dn", "-vf", "format=gray"])
         .args(tools.passthrough)
         .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stderr = child.stderr.take().unwrap();
-    let err_thread = std::thread::spawn(move || {
-        BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-    });
-    let size = (width * height) as usize;
+    let err_thread = crate::tools::collect_stderr(child.stderr.take().unwrap(), MAX_ERRORS);
     let mut buf = vec![0u8; size];
     let mut out = child.stdout.take().unwrap();
     let mut n = 0u64;
+    let mut failure = None;
     loop {
         if ctl.stop_point() {
-            let _ = child.kill();
             break;
         }
         match out.read_exact(&mut buf) {
@@ -55,13 +54,22 @@ pub fn for_each_gray_frame(
                 n += 1;
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
         }
+    }
+    if ctl.cancelled() || failure.is_some() {
+        let _ = child.kill();
     }
     let status = child.wait()?;
     let mut errors = err_thread.join().unwrap_or_default();
+    if let Some(e) = failure {
+        return Err(e.into());
+    }
     if !status.success() && !ctl.cancelled() {
-        errors.push(format!("ffmpeg a quitté avec le code {:?}", status.code()));
+        errors.push(format!("ffmpeg exited with code {:?}", status.code()));
     }
     Ok(DecodeReport { frames: n, errors })
 }

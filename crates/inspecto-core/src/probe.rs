@@ -19,6 +19,10 @@ pub struct VideoStream {
     pub bit_depth: Option<u32>,
     pub frame_rate: f64,
     pub frame_rate_raw: String,
+    /// Cadence de base déclarée (`r_frame_rate`), telle quelle (ex. « 30000/1001 »).
+    pub r_frame_rate: String,
+    /// Durée du flux vidéo en secondes, si le conteneur la donne.
+    pub duration_s: Option<f64>,
     pub nb_frames: Option<u64>,
     pub color_range: String,
     pub color_primaries: String,
@@ -54,6 +58,21 @@ pub struct MediaInfo {
 impl MediaInfo {
     pub fn main_video(&self) -> Option<&VideoStream> {
         self.video.first()
+    }
+
+    /// Nom court du conteneur pour l'affichage et la spec : ffprobe donne une liste
+    /// (« mov,mp4,m4a,3gp,3g2,mj2 ») ; l'extension du fichier tranche quand elle en fait partie.
+    pub fn container_short(&self) -> String {
+        let ext = Path::new(&self.path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let names: Vec<&str> = self.container.split(',').collect();
+        if names.contains(&ext.as_str()) {
+            return ext;
+        }
+        match names.first().copied().unwrap_or("") {
+            "matroska" => "mkv".into(),
+            "mpegts" => "ts".into(),
+            n => n.to_string(),
+        }
     }
 
     /// Base timecode du fichier, et numéro d'image absolu de la première image.
@@ -96,7 +115,7 @@ pub fn rational(r: &str) -> f64 {
     }
 }
 
-fn bit_depth_from_pix_fmt(pf: &str) -> Option<u32> {
+pub fn bit_depth_from_pix_fmt(pf: &str) -> Option<u32> {
     for (tag, d) in [("16", 16), ("14", 14), ("12", 12), ("10", 10)] {
         if pf.contains(&format!("p{tag}")) || pf.ends_with(&format!("{tag}le")) || pf.ends_with(&format!("{tag}be")) {
             return Some(d);
@@ -158,6 +177,8 @@ pub fn probe(tools: &Tools, path: &Path) -> anyhow::Result<MediaInfo> {
                     pix_fmt,
                     frame_rate: rational(&fr),
                     frame_rate_raw: fr,
+                    r_frame_rate: s(&st, "r_frame_rate"),
+                    duration_s: num::<f64>(&st, "duration").filter(|d| *d > 0.0),
                     nb_frames: num(&st, "nb_frames"),
                     color_range: s(&st, "color_range"),
                     color_primaries: s(&st, "color_primaries"),

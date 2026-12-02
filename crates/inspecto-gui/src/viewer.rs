@@ -25,6 +25,22 @@ impl Default for View {
 }
 
 const MAX_ZOOM: f32 = 32.0;
+/// Nombre maximal de vumètres affichés (au-delà, l'image n'aurait plus de place).
+const MAX_METERS: usize = 16;
+
+impl View {
+    /// Change le zoom en gardant le centre de la vue au même endroit de l'image.
+    pub fn zoom_by(&mut self, factor: f32) {
+        let old = self.zoom;
+        self.zoom = (old * factor).clamp(1.0, MAX_ZOOM);
+        self.pan *= self.zoom / old;
+    }
+
+    pub fn fit(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+}
 
 /// Niveau d'une crête sur l'échelle des vumètres : -60 dBFS à 0 dBFS.
 fn meter_level(peak: f32) -> f32 {
@@ -76,7 +92,7 @@ impl App {
         ui.add_space(4.0);
 
         // 2. Image et vumètres.
-        let meters_w = if tracks > 0 { 26.0 + tracks as f32 * 14.0 } else { 0.0 };
+        let meters_w = if tracks > 0 { 26.0 + tracks.min(MAX_METERS) as f32 * 14.0 } else { 0.0 };
         // Sous l'image : barre de transport (44), zoom et son (34), défaut sélectionné (environ 84).
         let below = 8.0 + 44.0 + 6.0 + 28.0 + 8.0 + 84.0;
         let ph = (h - 38.0 - below).max(80.0);
@@ -85,7 +101,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 8.0;
             self.preview(ui, Vec2::new(pw, ph), aspect);
             if tracks > 0 {
-                self.meters(ui, r, Vec2::new(meters_w, ph), tracks);
+                self.meters(ui, r, Vec2::new(meters_w, ph), tracks.min(MAX_METERS));
             }
         });
         ui.add_space(8.0);
@@ -112,7 +128,9 @@ impl App {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(11), egui::Color32::BLACK);
 
-        // Cmd + molette (Ctrl sous Windows) : zoom autour du pointeur. Clic molette : déplacer.
+        // Cmd + molette (Ctrl sous Windows) : zoom autour du pointeur. Image zoomée : glisser
+        // (ou clic molette) pour la déplacer.
+        self.viewer_hovered = resp.hovered();
         if resp.hovered() {
             // egui transforme Cmd/Ctrl + molette (et le pincement du pavé tactile) en facteur de zoom.
             let factor = ui.input(|i| i.zoom_delta());
@@ -127,7 +145,7 @@ impl App {
                 }
             }
         }
-        if resp.dragged_by(PointerButton::Middle) {
+        if resp.dragged_by(PointerButton::Middle) || (self.view.zoom > 1.0 && resp.dragged_by(PointerButton::Primary)) {
             self.view.pan += resp.drag_delta();
         }
         if self.view.zoom <= 1.0 {
@@ -142,7 +160,11 @@ impl App {
         }
         let img = image_rect(rect, aspect, &self.view);
         let Some(p) = self.player.as_mut() else { return };
-        if let Some(tex) = p.texture() {
+        if p.no_picture {
+            // L'image demandée n'existe pas (fichier plus court qu'annoncé, fichier retiré) :
+            // on ne laisse pas l'ancienne image sous un TC qui a changé.
+            painter.text(rect.center(), Align2::CENTER_CENTER, t(self.lang, "No picture at this position"), FontId::proportional(13.0), TEXT3);
+        } else if let Some(tex) = p.texture() {
             painter.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
         }
         if resp.clicked_by(PointerButton::Primary) {
@@ -169,8 +191,23 @@ impl App {
     }
 
     /// Un vumètre par piste audio : crête à la position de lecture, avec maintien d'une seconde.
+    /// Un clic passe de la crête des échantillons (PEAK, dBFS) au true peak (TP, dBTP).
     fn meters(&mut self, ui: &mut egui::Ui, r: &FileReport, size: Vec2, tracks: usize) {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let lang = self.lang;
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        if resp.clicked() {
+            self.meters_true_peak = !self.meters_true_peak;
+            self.view.hold.clear();
+        }
+        // Le true peak n'est mesuré que si Loudness ou True peak était coché à l'analyse.
+        let has_tp = r.waveforms.iter().any(|w| !w.true_peaks.is_empty());
+        let tp = self.meters_true_peak && has_tp;
+        let tip = match (self.meters_true_peak, has_tp) {
+            (true, false) => t(lang, "True peak not measured: turn on Loudness or True peak, then analyse again. Click: sample peak"),
+            (true, true) => t(lang, "True peak (dBTP). Click: sample peak"),
+            (false, _) => t(lang, "Sample peak (dBFS). Click: true peak"),
+        };
+        resp.on_hover_text(tip);
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(11), INS);
         let Some(pl) = self.player.as_ref() else { return };
@@ -178,7 +215,8 @@ impl App {
         let now = ui.input(|i| i.time);
         self.view.hold.resize(tracks, (0.0, 0.0));
         let top = rect.top() + 10.0;
-        let bottom = rect.bottom() - 18.0;
+        let bottom = rect.bottom() - 30.0;
+        p.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), Align2::CENTER_CENTER, if tp { "TP" } else { "PEAK" }, mono(8.5), if tp { BLUE } else { TEXT3 });
         let hgt = bottom - top;
         // Graduations : 0, -12, -24, -48 dBFS.
         for db in [0.0f32, -12.0, -24.0, -48.0] {
@@ -195,7 +233,7 @@ impl App {
                 .find(|w| w.track as usize == k + 1)
                 .and_then(|w| {
                     let i = ((frame as f64 / fps) / w.window_s) as usize;
-                    w.peaks.get(i).copied()
+                    if tp { w.true_peaks.get(i).copied() } else { w.peaks.get(i).copied() }
                 })
                 .unwrap_or(0.0);
             let lvl = meter_level(peak);
@@ -220,7 +258,7 @@ impl App {
                 p.line_segment([Pos2::new(x, y), Pos2::new(x + 9.0, y)], egui::Stroke::new(2.0, TEXT2));
             }
             let c = if k == listened { TEXT } else { TEXT4 };
-            p.text(Pos2::new(x + 4.5, rect.bottom() - 9.0), Align2::CENTER_CENTER, format!("{}", k + 1), mono(9.0), c);
+            p.text(Pos2::new(x + 4.5, rect.bottom() - 21.0), Align2::CENTER_CENTER, format!("{}", k + 1), mono(9.0), c);
         }
         if self.player.as_ref().is_some_and(|p| p.playing()) {
             ui.ctx().request_repaint();
@@ -275,14 +313,13 @@ impl App {
             ui.set_width(w);
             ui.spacing_mut().item_spacing.x = 4.0;
             if icon_button(ui, Icon::ZoomOut, t(lang, if cfg!(target_os = "macos") { "Zoom out (Cmd + wheel)" } else { "Zoom out (Ctrl + wheel)" }), false, self.view.zoom > 1.0) {
-                self.view.zoom = (self.view.zoom / 1.5).max(1.0);
+                self.view.zoom_by(1.0 / 1.5);
             }
             if icon_button(ui, Icon::ZoomIn, t(lang, if cfg!(target_os = "macos") { "Zoom in (Cmd + wheel)" } else { "Zoom in (Ctrl + wheel)" }), false, self.view.zoom < MAX_ZOOM) {
-                self.view.zoom = (self.view.zoom * 1.5).min(MAX_ZOOM);
+                self.view.zoom_by(1.5);
             }
             if text_button(ui, "FIT", t(lang, "Fit the picture"), Vec2::new(36.0, 28.0), false) {
-                self.view.zoom = 1.0;
-                self.view.pan = Vec2::ZERO;
+                self.view.fit();
             }
             if text_button(ui, "1:1", t(lang, "Actual pixels"), Vec2::new(36.0, 28.0), false) {
                 // Une image pixel pour un pixel d'écran, centrée.
@@ -394,8 +431,7 @@ impl App {
                 }
                 rows.push((t(lang, "Video").to_string(), f.join(" · ")));
             }
-            // ffprobe donne la famille de formats (« mov,mp4,m4a… ») : on garde le premier nom.
-            let container = m.container.split(',').next().unwrap_or("").to_string();
+            let container = m.container_short();
             let mut file = vec![container, format!("{:.2} s", m.duration_s)];
             if let Some(v) = m.main_video() {
                 if let Some(n) = v.nb_frames {
@@ -408,6 +444,7 @@ impl App {
                 file.push(format!("{:.1} Mb/s", b as f64 / 1e6));
             }
             rows.push((t(lang, "File").to_string(), file.join(" · ")));
+            let mut audio_rows: Vec<(usize, String)> = Vec::new();
             for (k, a) in m.audio.iter().enumerate() {
                 let mut f = vec![a.codec.clone()];
                 if let Some(b) = a.bit_depth {
@@ -425,10 +462,21 @@ impl App {
                         f.push(format!("peak {pk:.1} dBFS"));
                     }
                 }
-                if let Some(l) = r.loudness.iter().find(|l| l.stream == a.index) {
-                    f.push(format!("{:.1} LUFS", l.integrated_lufs));
+                if let Some(l) = r.loudness.iter().find(|l| l.covers(k + 1)) {
+                    f.push(format!("{:.1} LUFS · TP {:.1} dBTP", l.integrated_lufs, l.true_peak_dbtp));
                 }
-                rows.push((format!("{} {}", t(lang, "Audio"), k + 1), f.join(" · ")));
+                audio_rows.push((k + 1, f.join(" · ")));
+            }
+            // Pistes voisines identiques (PAD à 8 pistes mono) : une seule ligne « Audio 1-8 ».
+            let mut k = 0;
+            while k < audio_rows.len() {
+                let mut end = k;
+                while end + 1 < audio_rows.len() && audio_rows[end + 1].1 == audio_rows[k].1 {
+                    end += 1;
+                }
+                let name = if end > k { format!("{} {}-{}", t(lang, "Audio"), audio_rows[k].0, audio_rows[end].0) } else { format!("{} {}", t(lang, "Audio"), audio_rows[k].0) };
+                rows.push((name, audio_rows[k].1.clone()));
+                k = end + 1;
             }
             egui::Grid::new("media").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                 for (k, v) in rows {

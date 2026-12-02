@@ -17,10 +17,10 @@ Every check can be turned on or off, and tuned, before the analysis.
 
 | Group | Checks |
 |---|---|
-| File | decoding errors and truncated files, bitrate per second, I/P/B frame types, timecode consistency, duplicate files |
+| File | decoding errors and truncated files, bitrate per second, I/P/B frame types, timecode consistency, duplicate files, delivery specification |
 | Motion | repeated frames, freezes, cadence (24 in 25, retimes), isolated black / white / foreign frames, very short shots, dropped frames at regular intervals*, interlacing and field order |
-| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, repeated lines (tape transfers), loss of focus*, upscaled picture* |
-| Audio | peaks, clipping, DC offset, silence and muted tracks, dropouts, stereo phase, loudness EBU R128 (integrated, LRA, true peak), test tone |
+| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, upscaled picture* |
+| Audio | peaks, clipping, DC offset, silence and muted tracks, dropouts, stereo phase, true peak, loudness against a standard (integrated, short-term, LRA), test tone |
 | Reference | PSNR and SSIM against a source file |
 
 \* Experimental: indicative only, confirm by eye.
@@ -34,11 +34,13 @@ X-OCN, Cinema RAW Light) are not supported yet.
 Select a file after the analysis:
 
 - above the picture: file name, timecode and frame number; on the right, one meter per audio track;
-- zoom: Cmd + wheel (Ctrl + wheel on Windows) or the − + FIT 1:1 buttons; wheel click and drag to pan;
+- above the picture, on the right: one meter per audio track; click the meters to switch between sample peak and true peak;
+- zoom: Cmd + wheel (Ctrl + wheel on Windows), Cmd + / Cmd − / Cmd 0, or the − + FIT 1:1 buttons; drag the zoomed picture to pan;
 - transport: IN, previous issue, previous frame, play, next frame, next issue, OUT, loop between IN and OUT;
 - below: the selected issue with its detail, and the full media information;
 - the timeline shows the picture track and one track per audio stream, with every issue at its
-  timecode; click an issue, or anywhere inside its duration, to select it.
+  timecode; click an issue, or anywhere inside its duration, to select it. The same zoom
+  shortcuts and buttons work on the timeline when the pointer is over it.
 
 Shortcuts: `Space` play / pause, `J` `K` `L` (reverse, pause, forward; press J or L again for
 ×2, ×4, ×8), `←` `→` frame by frame, `↑` `↓` previous / next issue, `I` `O` IN and OUT, `M` mute.
@@ -46,7 +48,7 @@ Sound plays at normal speed only.
 
 ## Issues
 
-Choose the profile (Rushes, Master or one of yours) right above the Analyze button. During the
+Choose the base profile (Rushes or Master) right above the Analyze button, or load a preset (below). During the
 analysis, Pause / Resume and Stop replace it.
 
 Every issue has a number and a type icon (file, motion, picture, audio). The type buttons above
@@ -57,9 +59,34 @@ verdict, appears as ignored in the report, and is remembered when the file is an
 ## Checks and settings
 
 Each check has a switch; each group has one too. The arrow of a check opens its settings: a
-sensitivity (Low, Normal, High) or exact values. "Save as profile…" keeps the current checks and
-settings as your own profile, shown next to Rushes and Master (right-click it to delete it).
+sensitivity (Low, Normal, High) or exact values. A group switch is on as soon as one of its
+checks is on (the counter says how many); click it to turn the whole group off, or on.
+
+**Presets.** At the bottom of the Checks column: **Load** a saved preset (the cross deletes it),
+**Save** the current checks and settings as a preset, **Reset** to the loaded preset, **Import** a
+preset file, **Export** the current checks and settings to a file (JSON) for another computer.
 Column widths, window size, your profiles and ignored issues are kept between launches.
+
+**Loudness standards.** In the Loudness settings, pick a standard (France PAD CST-RT-040, EBU R128,
+ATSC A/85, UK DPP, Netflix, Spotify…): it fills the target, the tolerance, the short-term and LRA
+limits, and the limit of the True peak check. Each standard shows its source document. Standards
+measured on dialogue (Netflix, Disney+, HBO, Amazon Prime Video) are indicative: inspecto measures
+the whole programme. Mono tracks next to each other are measured as stereo pairs.
+
+**Delivery specification.** The arrow of the "Delivery specification" check opens the spec of the
+profile: container, resolution, frame rate (exact: 29.97 means 30000/1001), scan, codec, audio
+layout, start timecode… A field left on "Any" is not checked. Every difference is an error, and
+the report says COMPLIANT or NOT COMPLIANT. Save the profile to keep the spec; Import / Export
+exchange it as a JSON file. inspecto compares what the file declares, not the full MXF structure.
+
+**PAD France.** `presets/PAD_France_CST-RT-040.json` is a preset to import, from the
+CST-RT-040-TV recommendation (v1.2, 2016): Master
+checks, loudness -23 LUFS (±1 LU above two minutes; maximum with short-term ≤ -20 LUFS up to two
+minutes), true peak -3 dBTP, RGB gamut 5-246, and the PAD file spec (MXF, 1920×1080, 25i, MPEG-2
+4:2:2 50 Mb/s, 8 mono PCM 24-bit 48 kHz tracks). The codec is our reading of the AS-10 shim named
+by the document: check it against your broadcaster's own sheet.
+
+The interface is in English; French is in Settings (gear button, top right).
 
 ## Report
 
@@ -68,28 +95,28 @@ Column widths, window size, your profiles and ignored issues are kept between la
 
 ![PDF report](docs/screenshots/report_pdf.png)
 
-`Save report` writes three files in the chosen folder:
-
-- `inspecto_report.html`: self-contained page with thumbnails (it contains images of your media);
-- `inspecto_report.csv`: one line per event;
-- `inspecto_report.json`: everything, for other tools.
+The files are named `inspecto_report.*`; if the folder already holds a report, the new one is
+named `inspecto_report 2`, and so on. The HTML report contains images of your media.
 
 ## Command line
 
 ```
-inspecto [--profile rushes|master] [--enable check] [--disable check]
-         [--set setting=value] [--format html,json,csv,pdf] [--reference source.mov]
-         [--out folder] <files or folders>
+inspecto [--profile rushes|master | --preset preset.json] [--enable check] [--disable check]
+         [--standard id] [--spec spec.json] [--set setting=value]
+         [--format html,json,csv,pdf] [--reference source.mov] [--out folder] <files or folders>
 inspecto --list-checks
 inspecto --list-settings
+inspecto --list-standards
 ```
 
-The exit code is 0 when every file is OK, 1 when something needs checking, 2 on a problem.
+The exit code is 0 when every file is OK, 1 when something needs checking, 2 on a problem or an
+unreadable file, 3 on a wrong usage or when FFmpeg is not found.
 
 ## Updates
 
 At launch, inspecto reads `version.json` on GitHub. When a newer version is published, it offers
-to download it (Download / Cancel); a version you cancel is not offered again. The file is read
+to download it (Download / Cancel); a version you cancel is not offered again. Only a link to the
+inspecto repository is ever opened. The file is read
 with the system's `curl` (macOS, Windows 10 and later); offline, nothing happens.
 
 ## Build
@@ -99,16 +126,27 @@ Requirements on the Mac: [Rust](https://rustup.rs) and the Xcode command line to
 1. `build_mac.command`: DMG installer `dist/mac/inspecto_vX.Y.Z_mac.dmg` with the universal
    app (Apple Silicon + Intel), an Applications shortcut and the command line tool. Signed with
    your Developer ID when one is installed, notarised with the keychain profile
-   `inspecto-notarization` (or the one given in `NOTARY_PROFILE`).
+   `inspecto-notarization` (or the one given in `NOTARY_PROFILE`). The build ends with
+   `NOTARISED. Ready to publish`; otherwise the DMG is named `..._NOT_NOTARISED.dmg` and the
+   reason is printed.
 2. `build_windows.command`: Windows installer `dist/windows/inspecto_vX.Y.Z_windows_setup.exe`,
    built from the Mac (needs `brew install mingw-w64 makensis`). It installs inspecto for the
    current user, without administrator rights, with a Start menu shortcut and an uninstaller.
-   On a Windows PC, `build_windows.bat` does the same with the MSVC toolchain and NSIS.
+   On a Windows PC, `build_windows.bat` builds the same installer with the MSVC toolchain and
+   NSIS. The installer is not signed: Windows SmartScreen warns at the first launch.
+   The Mac build checks the installer right after making it (`scripts/check_nsis.py`, same
+   integrity check as Windows runs at launch) and deletes it if it is damaged. To check a copy
+   on another machine: `python3 scripts/check_nsis.py inspecto_vX.Y.Z_windows_setup.exe`.
 
 FFmpeg (LGPL) is prepared by the build scripts the first time and kept in `vendor/ffmpeg/`:
-built from source for macOS (about 15 min, once), downloaded from BtbN for Windows.
-`scripts/fetch_ffmpeg.command` prepares both at once; run it with `FORCE=1` to update FFmpeg
-after changing `FFMPEG_VERSION` in `scripts/fetch_ffmpeg.sh`.
+built from source for macOS (about 15 min, once), downloaded from BtbN for Windows (one dated
+build, verified by its SHA-256). `scripts/fetch_ffmpeg.command` prepares both at once. To change
+FFmpeg, edit the values at the top of `scripts/fetch_ffmpeg.sh`: the next build fetches it again.
+
+Tests: `cargo test` (the end-to-end tests need `ffmpeg` and `ffprobe` in the PATH, or in
+`INSPECTO_FFMPEG_DIR`; without them they are skipped). Run them with an LGPL FFmpeg like the one
+inspecto ships: `INSPECTO_FFMPEG_DIR` points to it, and `INSPECTO_TEST_MAKER` to a full FFmpeg
+(with libx264) that makes the test files.
 
 ## Credits
 

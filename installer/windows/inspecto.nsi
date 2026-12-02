@@ -57,7 +57,7 @@ Section "inspecto"
   File "${SRC}\ffmpeg.exe"
   File "${SRC}\ffprobe.exe"
   File "${SRC}\THIRD_PARTY_NOTICES.md"
-  File /nonfatal "${SRC}\FFMPEG_LICENSE.txt"
+  File "${SRC}\FFMPEG_LICENSE.txt"
 
   CreateShortcut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\inspecto.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"

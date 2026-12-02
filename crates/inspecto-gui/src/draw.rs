@@ -84,17 +84,16 @@ pub fn card_with_gap<R>(ui: &mut egui::Ui, gap: f32, add: impl FnOnce(&mut egui:
         .inner
 }
 
-/// Ligne en creux (liste).
+/// Ligne en creux (liste), cliquable. La ligne est déclarée cliquable avant son contenu :
+/// les boutons posés dedans reçoivent leurs clics, la ligne reçoit les autres.
 pub fn row(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    egui::Frame::new()
-        .fill(if selected { RAISE } else { INS })
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
+    ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+        egui::Frame::new().fill(if selected { RAISE } else { INS }).corner_radius(CornerRadius::same(11)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        })
-        .response
+        });
+    })
+    .response
 }
 
 /// Logo d'inspecto (viewBox 100) : loupe blanche, signal violet, pic magenta (l'anomalie).
@@ -156,16 +155,15 @@ pub fn group_icon(p: &egui::Painter, r: Rect, group: &str, c: Color32) {
     }
 }
 
-/// État d'un interrupteur. `Mixed` : un groupe dont une partie seulement est active.
+/// État d'un interrupteur.
 #[derive(Clone, Copy, PartialEq)]
 pub enum SwitchState {
     Off,
     On,
-    Mixed,
 }
 
 /// Interrupteur de la charte (repris d'Ingesto) : allumé vert plein et pastille blanche,
-/// éteint en creux avec pastille grise, partiel en creux avec pastille au milieu.
+/// éteint en creux avec pastille grise.
 /// `big` : 32×19 (groupe), sinon 28×16. Renvoie vrai au clic.
 pub fn switch(ui: &mut egui::Ui, state: SwitchState, big: bool, enabled: bool, tip: &str) -> bool {
     let (w, h, knob) = if big { (32.0, 19.0, 13.0) } else { (28.0, 16.0, 10.0) };
@@ -174,27 +172,22 @@ pub fn switch(ui: &mut egui::Ui, state: SwitchState, big: bool, enabled: bool, t
     let rad = CornerRadius::same((h / 2.0) as u8);
     let pad = (h - knob) / 2.0;
     let on = ui.ctx().animate_bool_with_time(resp.id, state == SwitchState::On, 0.15);
-    let mixed = state == SwitchState::Mixed;
     if on > 0.0 {
         p.rect_filled(r, rad, tint(GREEN, on));
     }
     if on < 1.0 {
         p.rect_filled(r, rad, tint(INS, 1.0 - on));
-        p.rect_stroke(r, rad, Stroke::new(1.0, tint(Color32::WHITE, if mixed { 0.18 } else { 0.09 } * (1.0 - on))), egui::StrokeKind::Inside);
+        p.rect_stroke(r, rad, Stroke::new(1.0, tint(Color32::WHITE, 0.09 * (1.0 - on))), egui::StrokeKind::Inside);
     }
     let x0 = r.left() + pad + knob / 2.0;
     let x1 = r.right() - pad - knob / 2.0;
-    let x = if mixed { (x0 + x1) / 2.0 } else { x0 + (x1 - x0) * on };
-    let kc = if mixed {
-        TEXT3
-    } else {
-        let g = Color32::from_rgb(0x5c, 0x62, 0x70);
-        Color32::from_rgb(
-            (g.r() as f32 + (255.0 - g.r() as f32) * on) as u8,
-            (g.g() as f32 + (255.0 - g.g() as f32) * on) as u8,
-            (g.b() as f32 + (255.0 - g.b() as f32) * on) as u8,
-        )
-    };
+    let x = x0 + (x1 - x0) * on;
+    let g = Color32::from_rgb(0x5c, 0x62, 0x70);
+    let kc = Color32::from_rgb(
+        (g.r() as f32 + (255.0 - g.r() as f32) * on) as u8,
+        (g.g() as f32 + (255.0 - g.g() as f32) * on) as u8,
+        (g.b() as f32 + (255.0 - g.b() as f32) * on) as u8,
+    );
     p.circle_filled(Pos2::new(x, r.center().y), knob / 2.0, if enabled { kc } else { tint(kc, 0.5) });
     let clicked = resp.clicked();
     if !tip.is_empty() {
@@ -275,6 +268,7 @@ pub enum Icon {
     ZoomIn,
     ZoomOut,
     Info,
+    Settings,
 }
 
 pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
@@ -364,6 +358,17 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             p.add(Shape::line_segment([m + Vec2::new(-d, 0.0), m + Vec2::new(d, 0.0)], Stroke::new(1.6, c)));
             if matches!(icon, Icon::ZoomIn) {
                 p.add(Shape::line_segment([m + Vec2::new(0.0, -d), m + Vec2::new(0.0, d)], Stroke::new(1.6, c)));
+            }
+        }
+        Icon::Settings => {
+            // Roue dentée : couronne, huit dents, moyeu.
+            let (ro, ri) = (r.width() * 0.30, r.width() * 0.12);
+            p.circle_stroke(m, ro * 0.78, Stroke::new(1.5, c));
+            p.circle_stroke(m, ri, Stroke::new(1.3, c));
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = Vec2::new(a.cos(), a.sin());
+                p.add(Shape::line_segment([m + d * ro * 0.78, m + d * ro * 1.18], Stroke::new(2.0, c)));
             }
         }
         Icon::Remove => {

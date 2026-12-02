@@ -2,25 +2,30 @@
 
 ## FFmpeg
 
-inspecto ships `ffmpeg` and `ffprobe` as separate executables, built under the GNU Lesser
-General Public License v2.1 or later (no GPL or non-free component).
+inspecto ships `ffmpeg` and `ffprobe` as separate executables, under the GNU Lesser General
+Public License (no GPL or non-free component). The licence text is installed with them
+(`FFMPEG_LICENSE.txt`).
 
-- macOS: built from the official FFmpeg source by `scripts/fetch_ffmpeg.sh`
-  (version and configure options are in that script).
-- Windows: LGPL build from https://github.com/BtbN/FFmpeg-Builds (version pinned in the same script).
+- macOS: built from the official FFmpeg source by `scripts/fetch_ffmpeg.sh` (version and
+  configure options are in that script). Licence: LGPL v2.1 or later,
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+- Windows: LGPL build from https://github.com/BtbN/FFmpeg-Builds. The exact build (dated tag,
+  file name, SHA-256) is fixed in `scripts/fetch_ffmpeg.sh`. This build enables FFmpeg's
+  "version 3" option: its licence is LGPL v3, https://www.gnu.org/licenses/lgpl-3.0.html
+  The build scripts and the list of libraries it contains are in the BtbN repository, at the
+  dated tag.
 - Source code: https://ffmpeg.org/download.html and https://github.com/FFmpeg/FFmpeg
-- Licence: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
 
 You may replace the bundled executables with your own build: inspecto looks for them in the
 `INSPECTO_FFMPEG_DIR` folder, then next to the inspecto executable, then in the PATH.
 
 ## Rust crates
 
-inspecto is built with eframe / egui (MIT or Apache-2.0), cpal (Apache-2.0), rfd (MIT), sys-locale,
+inspecto is built with eframe / egui (MIT or Apache-2.0), cpal (Apache-2.0), rfd (MIT),
 serde, serde_json and anyhow (MIT or Apache-2.0), genpdf, printpdf and image (MIT or Apache-2.0,
-PDF report), and winresource (MIT, Windows build only). The full dependency tree (about 160 crates, listed in
+PDF report), and winresource (MIT, Windows build only). The full dependency tree (about 190 crates per platform, listed in
 `Cargo.lock`) uses permissive licences only: MIT, Apache-2.0, Zlib, BSD-2/3-Clause, ISC, 0BSD,
-Unlicense, Unicode-3.0. Dual-licensed crates are used under their permissive option.
+Unlicense, Unicode-3.0, CC0-1.0, BSL-1.0. Dual-licensed crates are used under their permissive option.
 
 egui's default fonts (crate `epaint_default_fonts`) are distributed under the SIL Open Font
 Licence 1.1 (Hack, Noto Emoji, emoji-icon-font) and the Ubuntu Font Licence 1.0 (Ubuntu-Light).

@@ -76,6 +76,8 @@ struct AudioOut {
     played: Arc<AtomicU64>,
     rate: u32,
     stop: Arc<AtomicBool>,
+    /// Plus aucun son ne viendra : piste terminée ou illisible, ou sortie en erreur.
+    ended: Arc<AtomicBool>,
 }
 
 impl Drop for AudioOut {
@@ -95,47 +97,8 @@ fn start_audio(tools: &Tools, m: &Media, track: usize, frame: i64, muted: Arc<At
     let (ch, rate) = (config.channels as usize, config.sample_rate);
     let buf: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
     let played = Arc::new(AtomicU64::new(0));
-
-    // Décodage vers la mémoire tampon (2 s au plus d'avance).
-    {
-        let (buf, stop) = (buf.clone(), stop.clone());
-        let mut cmd = inspecto_core::tools::command(&tools.ffmpeg);
-        cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &seek_seconds(frame, m.fps), "-i"])
-            .arg(&m.path)
-            .args(["-map", &format!("0:a:{track}"), "-vn", "-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let cap = rate as usize * ch * 2;
-        std::thread::spawn(move || {
-            let Ok(mut child) = cmd.spawn() else { return };
-            let mut out = child.stdout.take().unwrap();
-            let mut raw = vec![0u8; 4 * ch * 1024];
-            let mut rest: Vec<u8> = Vec::new();
-            'read: while !stop.load(Ordering::Relaxed) {
-                let n = match out.read(&mut raw) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                rest.extend_from_slice(&raw[..n]);
-                let usable = rest.len() / 4 * 4;
-                let samples: Vec<f32> = rest[..usable].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                rest.drain(..usable);
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break 'read;
-                    }
-                    if buf.lock().unwrap().len() < cap {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                buf.lock().unwrap().extend(samples);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        });
-    }
 
     let fill = {
         let (buf, played, muted) = (buf.clone(), played.clone(), muted.clone());
@@ -155,14 +118,16 @@ fn start_audio(tools: &Tools, m: &Media, track: usize, frame: i64, muted: Arc<At
             played.fetch_add((got / ch) as u64, Ordering::Relaxed);
         }
     };
-    let err = |_e| {};
+    // Sortie débranchée ou en erreur : l'horloge repasse sur celle du système (voir `update`).
+    let err = {
+        let ended = ended.clone();
+        move |_e| ended.store(true, Ordering::Relaxed)
+    };
+    // La sortie est ouverte avant de lancer le décodage : si elle ne s'ouvre pas, rien n'est
+    // lancé (ni fil, ni FFmpeg).
     let stream = match format {
-        cpal::SampleFormat::F32 => {
-            let fill = fill;
-            device.build_output_stream::<f32, _, _>(config, move |d: &mut [f32], _| fill(d), err, None).ok()?
-        }
+        cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(config, move |d: &mut [f32], _| fill(d), err, None).ok()?,
         cpal::SampleFormat::I16 => {
-            let fill = fill;
             let mut tmp: Vec<f32> = Vec::new();
             device
                 .build_output_stream::<i16, _, _>(
@@ -182,22 +147,75 @@ fn start_audio(tools: &Tools, m: &Media, track: usize, frame: i64, muted: Arc<At
         _ => return None,
     };
     stream.play().ok()?;
-    Some(AudioOut { _stream: stream, played, rate, stop })
+
+    // Décodage vers la mémoire tampon (2 s au plus d'avance).
+    let mut cmd = inspecto_core::tools::command(&tools.ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &seek_seconds(frame, m.fps), "-i"])
+        .arg(&m.path)
+        .args(["-map", &format!("0:a:{track}"), "-vn", "-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let cap = rate as usize * ch * 2;
+    {
+        let (buf, stop, ended) = (buf.clone(), stop.clone(), ended.clone());
+        std::thread::spawn(move || {
+            if let Ok(mut child) = cmd.spawn() {
+                let mut out = child.stdout.take().unwrap();
+                let mut raw = vec![0u8; 4 * ch * 1024];
+                let mut rest: Vec<u8> = Vec::new();
+                'read: while !stop.load(Ordering::Relaxed) {
+                    let n = match out.read(&mut raw) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    rest.extend_from_slice(&raw[..n]);
+                    let usable = rest.len() / 4 * 4;
+                    let samples: Vec<f32> = rest[..usable].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    rest.drain(..usable);
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break 'read;
+                        }
+                        if buf.lock().unwrap().len() < cap {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    buf.lock().unwrap().extend(samples);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // Plus de son à venir (fin de la piste, piste illisible).
+            ended.store(true, Ordering::Relaxed);
+        });
+    }
+    Some(AudioOut { _stream: stream, played, rate, stop, ended })
 }
 
+/// Nombre maximal d'images gardées en mémoire par paquet de lecture arrière.
+const REVERSE_MAX_FRAMES: i64 = 16;
+
 /// Lecture arrière : un fil décode des paquets d'images de plus en plus tôt dans le fichier et
-/// les envoie de la dernière à la première. Le son est coupé.
-fn spawn_reverse(tools: &Tools, m: &Media, from: i64, w: u32, h: u32, chunk: i64) -> Receiver<(i64, ColorImage)> {
-    let (tx, rx) = mpsc::sync_channel::<(i64, ColorImage)>(chunk as usize * 2);
+/// les envoie de la dernière à la première. Aux vitesses ×2, ×4, ×8, seule une image sur 2, 4
+/// ou 8 est gardée (celles qui seront montrées) : la mémoire reste bornée. Le son est coupé.
+fn spawn_reverse(tools: &Tools, m: &Media, from: i64, w: u32, h: u32, step: i64) -> Receiver<(i64, ColorImage)> {
+    let step = step.max(1);
+    let (tx, rx) = mpsc::sync_channel::<(i64, ColorImage)>(4);
     let (tools, m) = (tools.clone(), m.clone());
     std::thread::spawn(move || {
+        let chunk = ((m.fps * 0.5).round() as i64).clamp(4, REVERSE_MAX_FRAMES) * step;
         let mut end = from; // première image déjà montrée : on décode ce qui la précède
         while end > 0 {
             let start = (end - chunk).max(0);
             let rx = spawn_video(&tools, &m, start, w, h, Some((end - start) as u32));
-            let frames: Vec<ColorImage> = rx.iter().collect();
-            for (i, img) in frames.into_iter().enumerate().rev() {
-                if tx.send((start + i as i64, img)).is_err() {
+            // On garde les images end-1, end-1-step, end-1-2*step…
+            let kept: Vec<(i64, ColorImage)> = rx.iter().enumerate().map(|(i, img)| (start + i as i64, img)).filter(|(f, _)| (end - 1 - f) % step == 0).collect();
+            if kept.is_empty() {
+                return;
+            }
+            for item in kept.into_iter().rev() {
+                if tx.send(item).is_err() {
                     return;
                 }
             }
@@ -206,6 +224,9 @@ fn spawn_reverse(tools: &Tools, m: &Media, from: i64, w: u32, h: u32, chunk: i64
     });
     rx
 }
+
+/// Durée minimale d'une boucle IN-OUT, en secondes.
+const MIN_LOOP_S: f64 = 0.5;
 
 /// Vitesses proposées par J et L (images par image de temps réel).
 const SPEEDS: [i32; 4] = [1, 2, 4, 8];
@@ -242,8 +263,6 @@ pub struct Player {
     pub looping: bool,
     muted: Arc<AtomicBool>,
     texture: Option<TextureHandle>,
-    /// L'image affichée est l'image exacte en pleine résolution (pause).
-    pub full_res: bool,
     preview: (u32, u32),
     stream: Option<Stream>,
     video_next: i64,
@@ -251,8 +270,12 @@ pub struct Player {
     play_t0: Instant,
     play_from: i64,
     still_tx: Sender<i64>,
-    still_rx: Receiver<(i64, ColorImage)>,
+    still_rx: Receiver<(i64, Option<ColorImage>)>,
     still_wanted: Option<i64>,
+    /// L'image demandée n'a pas pu être décodée (fin réelle du fichier, fichier retiré).
+    pub no_picture: bool,
+    /// Dernière avancée de l'horloge audio : (échantillons joués, instant).
+    audio_progress: (u64, Instant),
 }
 
 impl Player {
@@ -261,7 +284,7 @@ impl Player {
         let ph = even((media.height as f64 * pw as f64 / media.width.max(1) as f64).round() as u32);
         // Arrêt sur image : un fil dédié décode la dernière image demandée, en pleine résolution.
         let (still_tx, req_rx) = mpsc::channel::<i64>();
-        let (res_tx, still_rx) = mpsc::channel::<(i64, ColorImage)>();
+        let (res_tx, still_rx) = mpsc::channel::<(i64, Option<ColorImage>)>();
         {
             let (tools, m) = (tools.clone(), media.clone());
             std::thread::spawn(move || {
@@ -270,13 +293,12 @@ impl Player {
                         f = next;
                     }
                     let rx = spawn_video(&tools, &m, f, even(m.width), even(m.height), Some(1));
-                    if let Ok(img) = rx.recv() {
-                        if res_tx.send((f, img)).is_err() {
-                            break;
-                        }
-                        // L'interface ne se redessine pas d'elle-même en pause : on la réveille.
-                        ctx.request_repaint();
+                    // Pas d'image : on le dit, pour ne pas laisser l'ancienne image à l'écran.
+                    if res_tx.send((f, rx.recv().ok())).is_err() {
+                        break;
                     }
+                    // L'interface ne se redessine pas d'elle-même en pause : on la réveille.
+                    ctx.request_repaint();
                 }
             });
         }
@@ -291,7 +313,6 @@ impl Player {
             looping: false,
             muted: Arc::new(AtomicBool::new(false)),
             texture: None,
-            full_res: false,
             preview: (pw, ph),
             stream: None,
             video_next: 0,
@@ -301,6 +322,8 @@ impl Player {
             still_tx,
             still_rx,
             still_wanted: None,
+            no_picture: false,
+            audio_progress: (0, Instant::now()),
         };
         p.request_still();
         p
@@ -353,10 +376,10 @@ impl Player {
                 self.audio = start_audio(&self.tools, &self.media, self.track, self.frame, self.muted.clone());
             }
         } else {
-            let chunk = ((self.media.fps * 0.5).round() as i64 * -speed as i64).clamp(6, 240);
-            self.stream = Some(Stream::Reverse(spawn_reverse(&self.tools, &self.media, self.frame, w, h, chunk)));
+            self.stream = Some(Stream::Reverse(spawn_reverse(&self.tools, &self.media, self.frame, w, h, -speed as i64)));
         }
         self.play_t0 = Instant::now();
+        self.audio_progress = (0, Instant::now());
         self.play_from = self.frame;
         self.speed = speed;
         self.still_wanted = None;
@@ -383,7 +406,23 @@ impl Player {
 
     /// L : lecture avant, puis ×2, ×4, ×8 à chaque appui. J : la même chose en arrière.
     pub fn shuttle(&mut self, forward: bool) {
-        self.start(next_speed(self.speed, forward));
+        let next = next_speed(self.speed, forward);
+        if next != self.speed {
+            self.start(next);
+        }
+    }
+
+    /// Déplacement à la souris sur la timeline : la lecture s'arrête et l'image suit le pointeur.
+    pub fn scrub(&mut self, frame: i64) {
+        let frame = frame.clamp(0, self.last_frame());
+        if self.playing() {
+            self.speed = 0;
+            self.stream = None;
+            self.audio = None;
+        } else if frame == self.frame {
+            return;
+        }
+        self.seek(frame);
     }
 
     pub fn seek(&mut self, frame: i64) {
@@ -428,6 +467,21 @@ impl Player {
         }
     }
 
+    /// L'horloge audio n'avance que si du son est joué. Quand il n'en viendra plus (piste plus
+    /// courte que l'image, piste illisible, sortie débranchée) et qu'elle s'est arrêtée, la
+    /// lecture continue sur l'horloge du système à partir de l'image atteinte.
+    fn leave_dead_audio_clock(&mut self) {
+        let Some(a) = &self.audio else { return };
+        let played = a.played.load(Ordering::Relaxed);
+        if played != self.audio_progress.0 {
+            self.audio_progress = (played, Instant::now());
+        } else if a.ended.load(Ordering::Relaxed) && self.audio_progress.1.elapsed().as_millis() > 250 {
+            self.play_from = self.clock();
+            self.play_t0 = Instant::now();
+            self.audio = None;
+        }
+    }
+
     /// Position de lecture courante, en images, d'après l'horloge audio ou système.
     fn clock(&self) -> i64 {
         let secs = match &self.audio {
@@ -448,13 +502,16 @@ impl Player {
     pub fn update(&mut self, ctx: &egui::Context) {
         while let Ok((f, img)) = self.still_rx.try_recv() {
             if !self.playing() && self.still_wanted == Some(f) {
-                self.show(ctx, img);
-                self.full_res = true;
+                self.no_picture = img.is_none();
+                if let Some(img) = img {
+                    self.show(ctx, img);
+                }
             }
         }
         if !self.playing() {
             return;
         }
+        self.leave_dead_audio_clock();
         let clock = self.clock();
         let mut latest = None;
         match &self.stream {
@@ -483,24 +540,27 @@ impl Player {
         }
         if let Some((f, img)) = latest {
             self.frame = f;
-            self.full_res = false;
+            self.no_picture = false;
             self.show(ctx, img);
         }
         let (a, b) = self.loop_range();
+        // Une boucle de moins d'une demi-seconde relancerait FFmpeg sans arrêt : elle n'est pas
+        // jouée en boucle, la lecture s'arrête à sa borne.
+        let looping = self.looping && (b - a) as f64 >= self.media.fps * MIN_LOOP_S;
         if self.speed > 0 && clock >= if self.looping { b } else { self.last_frame() } {
-            if self.looping {
+            if looping {
                 self.frame = a;
                 self.start(self.speed);
             } else {
-                self.frame = self.last_frame();
+                self.frame = if self.looping { b } else { self.last_frame() };
                 self.pause();
             }
         } else if self.speed < 0 && clock <= if self.looping { a } else { 0 } {
-            if self.looping {
+            if looping {
                 self.frame = b;
                 self.start(self.speed);
             } else {
-                self.frame = 0;
+                self.frame = if self.looping { a } else { 0 };
                 self.pause();
             }
         }

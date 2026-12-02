@@ -1,4 +1,7 @@
-//! Passe « mesures » : statistiques par image (signalstats, cropdetect, idet) et gamut RVB.
+//! Passe « mesures » : statistiques par image (signalstats, idet), zone non noire et gamut RVB.
+//!
+//! Seulement des filtres LGPL : le FFmpeg livré avec inspecto est compilé sans `--enable-gpl`
+//! (`cropdetect`, par exemple, n'y existe pas).
 //!
 //! Une seule lecture du fichier : FFmpeg calcule les statistiques sur l'image complète et livre
 //! en parallèle une copie réduite au quart en YUV 4:4:4 16 bits, convertie en RVB ici pour
@@ -11,7 +14,7 @@ use crate::profile::Profile;
 use crate::tools::Tools;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -28,7 +31,8 @@ pub struct FrameStats {
     pub brng: f64,
     pub vrep: f64,
     pub tout: f64,
-    /// Zone non noire (x1, x2, y1, y2) selon cropdetect.
+    /// Zone non noire (x1, x2, y1, y2) : premières et dernières lignes et colonnes dont la
+    /// luminance moyenne dépasse `ACTIVE_LIMIT` (même règle que le filtre cropdetect).
     pub crop: Option<(i64, i64, i64, i64)>,
     /// 't' tff, 'b' bff, 'p' progressif, 'u' indéterminé.
     pub field: char,
@@ -50,13 +54,49 @@ pub struct StatsSummary {
     pub fields_bff: u64,
     pub fields_progressive: u64,
     pub active_area: Option<String>,
+    /// Hauteur utile la plus fréquente, en lignes.
+    pub active_height: Option<i64>,
 }
 
-fn kr_kb(color_space: &str) -> (f64, f64) {
+fn kr_kb(color_space: &str, height: u32) -> (f64, f64) {
     match color_space {
         "bt2020nc" | "bt2020c" | "bt2020" => (0.2627, 0.0593),
         "bt470bg" | "smpte170m" | "bt601" => (0.299, 0.114),
+        "bt709" => (0.2126, 0.0722),
+        // Sans indication : la définition standard est en BT.601, le reste en BT.709.
+        _ if height <= 576 => (0.299, 0.114),
         _ => (0.2126, 0.0722),
+    }
+}
+
+/// Format dans lequel les mesures sont faites. Les sources YUV sont mesurées telles quelles ;
+/// les autres (RVB, niveaux de gris…) sont d'abord converties en YUV 10 bits BT.709 plage
+/// vidéo, pour que l'échelle et la matrice soient connues au lieu d'être devinées.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasureFormat {
+    /// Filtres placés avant les mesures (vide pour une source YUV).
+    pub convert: &'static str,
+    pub depth: u32,
+    pub full_range: bool,
+    pub kr: f64,
+    pub kb: f64,
+}
+
+/// Seuil de la zone non noire, en part de la valeur maximale : 0,094 × 255 = 24 en 8 bits.
+pub const ACTIVE_LIMIT: f64 = 0.094;
+
+pub fn measure_format(v: &VideoStream) -> MeasureFormat {
+    if v.pix_fmt.starts_with("yuv") {
+        let (kr, kb) = kr_kb(&v.color_space, v.height);
+        MeasureFormat {
+            convert: "",
+            depth: crate::probe::bit_depth_from_pix_fmt(&v.pix_fmt).unwrap_or(8).clamp(8, 16),
+            full_range: v.color_range == "pc" || v.pix_fmt.starts_with("yuvj"),
+            kr,
+            kb,
+        }
+    } else {
+        MeasureFormat { convert: "scale=out_color_matrix=bt709:out_range=tv,format=yuv444p10le,", depth: 10, full_range: false, kr: 0.2126, kb: 0.0722 }
     }
 }
 
@@ -89,106 +129,178 @@ fn gamut(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> (f64, f64)
     (over as f64 / n as f64, under as f64 / n as f64)
 }
 
-/// Lance la passe et renvoie une mesure par image.
-pub fn measure(tools: &Tools, path: &Path, v: &VideoStream, ctl: &Control) -> anyhow::Result<Vec<FrameStats>> {
-    let tmp = std::env::temp_dir().join(format!("inspecto-{}-{}", std::process::id(), rand_suffix()));
-    std::fs::create_dir_all(&tmp)?;
+/// Lance la passe et renvoie une mesure par image. Une passe qui échoue est une erreur :
+/// elle ne doit jamais passer pour « aucun défaut ».
+pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl: &Control) -> anyhow::Result<Vec<FrameStats>> {
+    anyhow::ensure!(v.width > 0 && v.height > 0, "video stream without dimensions");
+    let tmp = crate::tools::TempDir::new("stats")?;
+    let mf = measure_format(v);
     let (w4, h4) = (((v.width / 4).max(2) & !1) as usize, ((v.height / 4).max(2) & !1) as usize);
     let graph = format!(
-        "[0:v:0]split=2[a][b];\
-         [a]signalstats=stat=tout+vrep+brng,cropdetect=limit=0.094:round=2:reset=1,idet,metadata=mode=print:file=stats.txt[ao];\
-         [b]scale={w4}:{h4}:flags=area,format=yuv444p16le[bo]"
+        "[0:{idx}]{pre}split=4[a][b][r][c];\
+         [a]signalstats=stat=tout+vrep+brng,idet,metadata=mode=print:file=stats.txt[ao];\
+         [r]extractplanes=y,scale=1:ih:flags=area,bbox=min_val={lim},metadata=mode=print:file=rows.txt[ro];\
+         [c]extractplanes=y,scale=iw:1:flags=area,bbox=min_val={lim},metadata=mode=print:file=cols.txt[co];\
+         [b]scale={w4}:{h4}:flags=area,format=yuv444p16le[bo]",
+        idx = v.index,
+        pre = mf.convert,
+        lim = active_min_val(mf.depth),
     );
     let mut child = crate::tools::command(&tools.ffmpeg)
-        .current_dir(&tmp)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-ignore_chapters", "1", "-i"])
-        .arg(path)
-        .args(["-filter_complex", &graph, "-map", "[ao]", "-f", "null", "-", "-map", "[bo]"])
+        .current_dir(&tmp.0)
+        .args(crate::tools::input_opts(container))
+        .arg("-i")
+        .arg(crate::tools::absolute(path))
+        .args(["-filter_complex", &graph, "-map", "[ao]", "-map", "[ro]", "-map", "[co]", "-f", "null", "-", "-map", "[bo]"])
         .args(tools.passthrough)
         .args(["-f", "rawvideo", "pipe:1"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
-    let full_range = v.color_range == "pc";
-    let (kr, kb) = kr_kb(&v.color_space);
+    let err_thread = crate::tools::collect_stderr(child.stderr.take().unwrap(), 20);
     let n = w4 * h4;
     let mut buf = vec![0u8; n * 3 * 2];
     let mut gam = Vec::new();
     let mut out = child.stdout.take().unwrap();
+    let mut failure = None;
     loop {
         if ctl.stop_point() {
-            let _ = child.kill();
             break;
         }
         match out.read_exact(&mut buf) {
-            Ok(()) => gam.push(gamut(&buf, n, full_range, kr, kb)),
+            Ok(()) => gam.push(gamut(&buf, n, mf.full_range, mf.kr, mf.kb)),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
         }
     }
-    let _ = child.wait();
-    let txt = std::fs::read_to_string(tmp.join("stats.txt")).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp);
-    let mut frames = parse(&txt);
+    if ctl.cancelled() || failure.is_some() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let errors = err_thread.join().unwrap_or_default();
+    if let Some(e) = failure {
+        return Err(e.into());
+    }
+    if ctl.cancelled() {
+        return Ok(Vec::new());
+    }
+    let mut frames = match std::fs::File::open(tmp.0.join("stats.txt")) {
+        Ok(f) => parse(std::io::BufReader::new(f).lines().map_while(Result::ok)),
+        Err(_) => Vec::new(),
+    };
+    if !status.success() || frames.is_empty() {
+        anyhow::bail!("{}", errors.first().cloned().unwrap_or_else(|| format!("ffmpeg exited with code {:?}", status.code())));
+    }
     for (f, g) in frames.iter_mut().zip(gam) {
         f.gamut_over = g.0;
         f.gamut_under = g.1;
     }
+    let read_bbox = |name: &str, lo: &str, hi: &str| match std::fs::File::open(tmp.0.join(name)) {
+        Ok(f) => parse_bbox(std::io::BufReader::new(f).lines().map_while(Result::ok), lo, hi),
+        Err(_) => Vec::new(),
+    };
+    let rows = read_bbox("rows.txt", "lavfi.bbox.y1", "lavfi.bbox.y2");
+    let cols = read_bbox("cols.txt", "lavfi.bbox.x1", "lavfi.bbox.x2");
+    for (i, f) in frames.iter_mut().enumerate() {
+        if let (Some(Some((y1, y2))), Some(Some((x1, x2)))) = (rows.get(i), cols.get(i)) {
+            f.crop = Some((*x1, *x2, *y1, *y2));
+        }
+    }
     Ok(frames)
 }
 
-fn rand_suffix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+/// Valeur de `bbox` équivalente au seuil `ACTIVE_LIMIT` : `bbox` garde les valeurs strictement
+/// supérieures, une moyenne au-dessus de 23,97 (8 bits) est donc une moyenne d'au moins 24.
+fn active_min_val(depth: u32) -> i64 {
+    (ACTIVE_LIMIT * ((1u64 << depth) - 1) as f64).floor() as i64
 }
 
-fn parse(txt: &str) -> Vec<FrameStats> {
-    let mut frames: Vec<FrameStats> = Vec::new();
-    let mut kv: HashMap<&str, &str> = HashMap::new();
-    let flush = |kv: &mut HashMap<&str, &str>, frames: &mut Vec<FrameStats>| {
-        if kv.is_empty() {
-            return;
-        }
-        let g = |k: &str| kv.get(k).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
-        let crop = match (kv.get("lavfi.cropdetect.x1"), kv.get("lavfi.cropdetect.x2"), kv.get("lavfi.cropdetect.y1"), kv.get("lavfi.cropdetect.y2")) {
-            (Some(a), Some(b), Some(c), Some(d)) => match (a.parse(), b.parse(), c.parse(), d.parse()) {
-                (Ok(a), Ok(b), Ok(c), Ok(d)) => Some((a, b, c, d)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let field = match kv.get("lavfi.idet.single.current_frame").copied() {
-            Some("tff") => 't',
-            Some("bff") => 'b',
-            Some("progressive") => 'p',
-            _ => 'u',
-        };
-        frames.push(FrameStats {
-            ymin: g("lavfi.signalstats.YMIN"),
-            ylow: g("lavfi.signalstats.YLOW"),
-            yavg: g("lavfi.signalstats.YAVG"),
-            yhigh: g("lavfi.signalstats.YHIGH"),
-            ymax: g("lavfi.signalstats.YMAX"),
-            satavg: g("lavfi.signalstats.SATAVG"),
-            sathigh: g("lavfi.signalstats.SATHIGH"),
-            satmax: g("lavfi.signalstats.SATMAX"),
-            brng: g("lavfi.signalstats.BRNG"),
-            vrep: g("lavfi.signalstats.VREP"),
-            tout: g("lavfi.signalstats.TOUT"),
-            crop,
-            field,
-            ..Default::default()
-        });
-        kv.clear();
-    };
-    for line in txt.lines() {
+/// Lit la sortie de `bbox` (après réduction à une colonne ou une ligne de moyennes) : une entrée
+/// par image, `None` si l'image est entièrement noire.
+fn parse_bbox(lines: impl Iterator<Item = String>, lo: &str, hi: &str) -> Vec<Option<(i64, i64)>> {
+    let mut out: Vec<Option<(i64, i64)>> = Vec::new();
+    let mut cur = (None::<i64>, None::<i64>);
+    let mut open = false;
+    for line in lines {
         if line.starts_with("frame:") {
-            flush(&mut kv, &mut frames);
-        } else if let Some((k, v)) = line.split_once('=') {
-            kv.insert(k.trim(), v.trim());
+            if open {
+                out.push(cur.0.zip(cur.1));
+            }
+            open = true;
+            cur = (None, None);
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == lo {
+                cur.0 = v.trim().parse().ok();
+            } else if k.trim() == hi {
+                cur.1 = v.trim().parse().ok();
+            }
         }
     }
-    flush(&mut kv, &mut frames);
+    if open {
+        out.push(cur.0.zip(cur.1));
+    }
+    out
+}
+
+/// Lit la sortie du filtre `metadata` ligne par ligne (le fichier n'est jamais chargé en entier).
+fn parse(lines: impl Iterator<Item = String>) -> Vec<FrameStats> {
+    let mut frames: Vec<FrameStats> = Vec::new();
+    let mut cur: Option<FrameStats> = None;
+    let close = |cur: &mut Option<FrameStats>, frames: &mut Vec<FrameStats>| {
+        if let Some(f) = cur.take() {
+            frames.push(f);
+        }
+    };
+    for line in lines {
+        if line.starts_with("frame:") {
+            close(&mut cur, &mut frames);
+            cur = Some(FrameStats { field: 'u', ..Default::default() });
+            continue;
+        }
+        let (Some(f), Some((k, v))) = (cur.as_mut(), line.split_once('=')) else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        let num = || v.parse::<f64>().unwrap_or(0.0);
+        match k {
+            "lavfi.signalstats.YMIN" => f.ymin = num(),
+            "lavfi.signalstats.YLOW" => f.ylow = num(),
+            "lavfi.signalstats.YAVG" => f.yavg = num(),
+            "lavfi.signalstats.YHIGH" => f.yhigh = num(),
+            "lavfi.signalstats.YMAX" => f.ymax = num(),
+            "lavfi.signalstats.SATAVG" => f.satavg = num(),
+            "lavfi.signalstats.SATHIGH" => f.sathigh = num(),
+            "lavfi.signalstats.SATMAX" => f.satmax = num(),
+            "lavfi.signalstats.BRNG" => f.brng = num(),
+            "lavfi.signalstats.VREP" => f.vrep = num(),
+            "lavfi.signalstats.TOUT" => f.tout = num(),
+            "lavfi.idet.single.current_frame" => {
+                f.field = match v {
+                    "tff" => 't',
+                    "bff" => 'b',
+                    "progressive" => 'p',
+                    _ => 'u',
+                }
+            }
+            _ => {}
+        }
+    }
+    close(&mut cur, &mut frames);
     frames
+}
+
+/// Trame affichée en premier d'après le champ `field_order` de ffprobe : « tt » et « bb »
+/// (même ordre codé et affiché), « tb » (haute codée en premier, basse affichée en premier)
+/// et « bt » (l'inverse).
+fn displayed_first(tagged: &str) -> Option<char> {
+    match tagged {
+        "tt" | "bt" => Some('t'),
+        "bb" | "tb" => Some('b'),
+        _ => None,
+    }
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -202,9 +314,9 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// Transforme les mesures en événements selon les contrôles cochés.
 pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -> (Vec<Event>, StatsSummary) {
     let mut ev = Vec::new();
-    let depth = v.bit_depth.unwrap_or(8).clamp(8, 16);
-    let sf = (1u32 << (depth - 8)) as f64;
-    let full = v.color_range == "pc";
+    let mf = measure_format(v);
+    let sf = (1u32 << (mf.depth - 8)) as f64;
+    let full = mf.full_range;
     let (black, white) = if full { (0.0, 255.0) } else { (16.0, 235.0) };
     let min_frames = |id: &str| ((p.v(id) * ctx.rate).round() as i64).max(1);
     let (brng_ratio, gamut_ratio, sat_max) = (p.v("legal.ratio") / 100.0, p.v("gamut.ratio") / 100.0, p.v("saturation.max"));
@@ -347,7 +459,7 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
                     "Interlaced picture in a file flagged as progressive",
                     format!("{}% of frames show combing ({})", inter * 100 / known, if detected == "tt" { "top field first" } else { "bottom field first" }),
                 ));
-            } else if !tagged.starts_with(detected) {
+            } else if displayed_first(tagged).is_some_and(|d| Some(d) != detected.chars().next()) {
                 ev.push(ctx.whole(
                     "interlace",
                     Severity::Error,
@@ -367,9 +479,34 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
             *areas.entry(c).or_default() += 1;
         }
     }
-    let active = areas.into_iter().max_by_key(|(_, k)| *k).map(|((x1, x2, y1, y2), _)| {
-        format!("{}x{} at {},{}", x2 - x1 + 1, y2 - y1 + 1, x1, y1)
-    });
+    let usual = areas.into_iter().max_by_key(|(c, k)| (*k, *c)).map(|(c, _)| c);
+    let active = usual.map(|(x1, x2, y1, y2)| format!("{}x{} at {},{}", x2 - x1 + 1, y2 - y1 + 1, x1, y1));
+
+    // Variation de letterbox : sur un fichier à bandes noires, les passages où la bande du haut
+    // ou du bas n'a plus sa taille habituelle. Une bande plus petite (image dans la bande) est
+    // toujours relevée ; une bande plus grande ne l'est que sur une image claire, parce qu'un
+    // bord d'image sombre se confond avec la bande.
+    if let (true, Some((_, _, y1, y2))) = (p.on("letterbox"), usual) {
+        let (top, bottom) = (y1, v.height as i64 - 1 - y2);
+        if top + bottom >= 16 {
+            let tol = p.v("letterbox.tolerance");
+            let off = |s: &FrameStats| -> Option<(i64, i64)> {
+                let (_, _, a, b) = s.crop?;
+                let (t, bt) = (a, v.height as i64 - 1 - b);
+                let lit = s.yavg / sf > black + 15.0;
+                let smaller = (top - t) as f64 > tol || (bottom - bt) as f64 > tol;
+                let larger = ((t - top) as f64 > tol || (bt - bottom) as f64 > tol) && s.yavg / sf > black + 40.0;
+                (lit && (smaller || larger)).then_some((t, bt))
+            };
+            let hits: Vec<i64> = (0..n).filter(|&i| off(&stats[i]).is_some()).map(|i| i as i64).collect();
+            for (a, b) in runs(&hits, 2) {
+                if b - a + 1 >= min_frames("letterbox.min_s") {
+                    let (t, bt) = off(&stats[a as usize]).unwrap_or((top, bottom));
+                    ev.push(ctx.event("letterbox", Severity::Warning, a, b, "Letterbox size changes", format!("bars {t} px top, {bt} px bottom (usual: {top} and {bottom})")).experimental());
+                }
+            }
+        }
+    }
 
     let summary = StatsSummary {
         y_min: stats.iter().map(|s| s.ymin / sf).fold(f64::MAX, f64::min).min(255.0),
@@ -383,6 +520,7 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
         fields_bff: bff,
         fields_progressive: prog,
         active_area: active,
+        active_height: usual.map(|(_, _, y1, y2)| y2 - y1 + 1),
     };
     (ev, summary)
 }
@@ -393,13 +531,26 @@ mod tests {
 
     #[test]
     fn lecture_metadata() {
-        let txt = "frame:0    pts:0       pts_time:0\nlavfi.signalstats.YMIN=64\nlavfi.signalstats.YMAX=940\nlavfi.idet.single.current_frame=progressive\nlavfi.cropdetect.x1=0\nlavfi.cropdetect.x2=1919\nlavfi.cropdetect.y1=0\nlavfi.cropdetect.y2=1079\nframe:1    pts:1\nlavfi.signalstats.YMIN=4\n";
-        let f = parse(txt);
+        let txt = "frame:0    pts:0       pts_time:0\nlavfi.signalstats.YMIN=64\nlavfi.signalstats.YMAX=940\nlavfi.idet.single.current_frame=progressive\nframe:1    pts:1\nlavfi.signalstats.YMIN=4\n";
+        let f = parse(txt.lines().map(String::from));
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].ymin, 64.0);
         assert_eq!(f[0].field, 'p');
-        assert_eq!(f[0].crop, Some((0, 1919, 0, 1079)));
         assert_eq!(f[1].ymin, 4.0);
+    }
+
+    #[test]
+    fn zone_non_noire_lue_image_par_image() {
+        let txt = "frame:0    pts:0\nlavfi.bbox.x1=0\nlavfi.bbox.x2=0\nlavfi.bbox.y1=140\nlavfi.bbox.y2=939\nframe:1    pts:1\nframe:2    pts:2\nlavfi.bbox.y1=0\nlavfi.bbox.y2=1079\n";
+        let r = parse_bbox(txt.lines().map(String::from), "lavfi.bbox.y1", "lavfi.bbox.y2");
+        assert_eq!(r, vec![Some((140, 939)), None, Some((0, 1079))]);
+    }
+
+    #[test]
+    fn seuil_de_zone_non_noire() {
+        // Même règle que cropdetect=limit=0.094 : moyenne strictement au-dessus de 0,094 × max.
+        assert_eq!(active_min_val(8), 23);
+        assert_eq!(active_min_val(10), 96);
     }
 
     #[test]
