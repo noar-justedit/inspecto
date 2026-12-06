@@ -43,6 +43,13 @@ fn aucun_filtre_gpl() {
                         }
                     }
                 }
+                // Dernier filtre d'un graphe (« …,mpdecimate" »), ou filtre seul après -vf / -af.
+                let alone = format!("\"{f}\"");
+                let last = [',', ';', ']'].iter().any(|p| code.contains(&format!("{p}{f}\"")));
+                let after_opt = code.contains(&alone) && ["\"-vf\"", "\"-af\"", "\"-filter", "\"-lavfi\""].iter().any(|o| code.contains(o));
+                if last || after_opt {
+                    found.push(format!("{path}:{}: {f}", n + 1));
+                }
             }
         }
     }

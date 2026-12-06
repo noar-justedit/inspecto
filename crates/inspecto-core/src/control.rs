@@ -5,7 +5,7 @@
 //! Les passes courtes qui ne lisent pas image par image (loudness, phase, débit) finissent
 //! leur travail en cours.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -48,6 +48,39 @@ impl Control {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.cancelled()
+    }
+}
+
+/// Avancement d'une passe : position lue (en secondes du fichier) sur la durée totale.
+/// La barre de progression suit la passe la plus en retard.
+pub struct Meter {
+    total: f64,
+    pos: AtomicU64,
+}
+
+impl Meter {
+    pub fn new(total: f64) -> Meter {
+        Meter { total, pos: AtomicU64::new(0f64.to_bits()) }
+    }
+
+    /// Position atteinte, en secondes.
+    pub fn at(&self, seconds: f64) {
+        if seconds.is_finite() {
+            self.pos.store(seconds.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Passe terminée.
+    pub fn done(&self) {
+        self.at(self.total);
+    }
+
+    /// Part faite, de 0 à 1.
+    pub fn fraction(&self) -> f32 {
+        if self.total <= 0.0 {
+            return 0.0;
+        }
+        (f64::from_bits(self.pos.load(Ordering::Relaxed)) / self.total).clamp(0.0, 1.0) as f32
     }
 }
 

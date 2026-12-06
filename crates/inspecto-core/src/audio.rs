@@ -19,6 +19,11 @@ use std::process::Stdio;
 
 const WIN_S: f64 = 0.1;
 
+/// Au-delà de cette valeur (+12 dBFS), un échantillon n'est pas un son trop fort mais un
+/// échantillon corrompu (vu sur un rush de téléphone : 90 000, soit +99 dBFS, au début du son).
+/// Un décodeur avec perte peut légitimement dépasser 1,0 de quelques dB, jamais de 12.
+const CORRUPT_LIMIT: f32 = 4.0;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ChannelSummary {
     pub stream: u32,
@@ -27,7 +32,14 @@ pub struct ChannelSummary {
     pub rms_dbfs: f64,
     pub dc_offset: f64,
     pub clipped_samples: u64,
+    /// Échantillons corrompus (au-delà de +12 dBFS ou non numériques), exclus des autres mesures.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub corrupted_samples: u64,
     pub silent: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -65,6 +77,8 @@ struct Channel {
     run_clip: u32,
     /// Images (au sens vidéo) où une saturation est relevée.
     clip_frames: Vec<i64>,
+    corrupted: u64,
+    corrupt_frames: Vec<i64>,
     /// RMS, crête et passages par zéro de chaque fenêtre de 100 ms.
     win_rms: Vec<f64>,
     win_peak: Vec<f64>,
@@ -78,7 +92,7 @@ struct Channel {
 
 impl Channel {
     fn new() -> Self {
-        Channel { peak: 0.0, sumsq: 0.0, sum: 0.0, n: 0, clipped: 0, run_clip: 0, clip_frames: Vec::new(), win_rms: Vec::new(), win_peak: Vec::new(), win_zc: Vec::new(), w_sumsq: 0.0, w_peak: 0.0, w_zc: 0, w_n: 0, last: 0.0 }
+        Channel { peak: 0.0, sumsq: 0.0, sum: 0.0, n: 0, clipped: 0, run_clip: 0, clip_frames: Vec::new(), corrupted: 0, corrupt_frames: Vec::new(), win_rms: Vec::new(), win_peak: Vec::new(), win_zc: Vec::new(), w_sumsq: 0.0, w_peak: 0.0, w_zc: 0, w_n: 0, last: 0.0 }
     }
 }
 
@@ -112,6 +126,7 @@ pub fn analyze_stream(
     p: &Profile,
     ctx: &TcCtx,
     ctl: &Control,
+    meter: &crate::control::Meter,
 ) -> anyhow::Result<AudioResult> {
     let ch_n = a.channels.max(1) as usize;
     let rate = a.sample_rate.max(1) as usize;
@@ -144,11 +159,22 @@ pub fn analyze_stream(
             }
         };
         pending.extend_from_slice(&buf[..k]);
+        meter.at(sample_index as f64 / rate as f64);
         let frame_bytes = 4 * ch_n;
         let usable = pending.len() / frame_bytes * frame_bytes;
         for fr in pending[..usable].chunks_exact(frame_bytes) {
             for (c, ch) in chans.iter_mut().enumerate() {
-                let x = f32::from_le_bytes([fr[4 * c], fr[4 * c + 1], fr[4 * c + 2], fr[4 * c + 3]]);
+                let mut x = f32::from_le_bytes([fr[4 * c], fr[4 * c + 1], fr[4 * c + 2], fr[4 * c + 3]]);
+                // Échantillon corrompu : compté à part, puis traité comme un silence pour que
+                // la crête, le clipping et la forme d'onde ne le prennent pas pour du son.
+                if !x.is_finite() || x.abs() > CORRUPT_LIMIT {
+                    ch.corrupted += 1;
+                    let f = ctx.frame_of_seconds(sample_index as f64 / rate as f64);
+                    if ch.corrupt_frames.last() != Some(&f) {
+                        ch.corrupt_frames.push(f);
+                    }
+                    x = 0.0;
+                }
                 let ax = x.abs() as f64;
                 ch.peak = ch.peak.max(ax);
                 ch.sumsq += ax * ax;
@@ -208,7 +234,10 @@ pub fn analyze_stream(
         let rms = if ch.n > 0 { (ch.sumsq / ch.n as f64).sqrt() } else { 0.0 };
         let dc = if ch.n > 0 { ch.sum / ch.n as f64 } else { 0.0 };
         let max_win = ch.win_rms.iter().cloned().fold(0.0, f64::max);
-        let silent = db(max_win) < -70.0;
+        // Piste muette : jamais au-dessus du seuil réglable (`silence.muted`, -70 dBFS par défaut) ;
+        // sans le contrôle Silence, -70 dBFS sert aux autres contrôles (coupures, bip).
+        let muted_db = if p.on("silence") { p.v("silence.muted") } else { -70.0 };
+        let silent = db(max_win) < muted_db;
         sums.push(ChannelSummary {
             stream: a.index,
             channel: c as u32 + 1,
@@ -216,10 +245,14 @@ pub fn analyze_stream(
             rms_dbfs: db(rms),
             dc_offset: dc,
             clipped_samples: ch.clipped,
+            corrupted_samples: ch.corrupted,
             silent,
         });
 
         if p.on("audio_levels") {
+            for (x, y) in runs(&ch.corrupt_frames, (ctx.rate / 2.0) as i64) {
+                ev.push(ctx.event("audio_levels", Severity::Error, x, y, format!("{}: corrupted audio samples", name(c)), format!("{} samples far above full scale (over +12 dBFS), ignored by the other audio checks", ch.corrupted)));
+            }
             for (x, y) in runs(&ch.clip_frames, (ctx.rate / 2.0) as i64) {
                 ev.push(ctx.event("audio_levels", Severity::Error, x, y, format!("{}: clipping", name(c)), "samples at full scale"));
             }
@@ -325,6 +358,9 @@ pub struct Program {
     pub streams: Vec<u32>,
     pub sample_rate: u32,
     pub channels: u32,
+    /// Remplacer par du silence les échantillons corrompus (vus par la passe par flux) avant de
+    /// mesurer loudness, true peak et phase.
+    pub scrub: bool,
 }
 
 impl Program {
@@ -353,11 +389,11 @@ pub fn programs(streams: &[AudioStream]) -> Vec<Program> {
         let a = &streams[i];
         match streams.get(i + 1) {
             Some(b) if a.channels == 1 && b.channels == 1 && a.sample_rate == b.sample_rate => {
-                out.push(Program { first: i, second: Some(i + 1), streams: vec![a.index, b.index], sample_rate: a.sample_rate, channels: 2 });
+                out.push(Program { first: i, second: Some(i + 1), streams: vec![a.index, b.index], sample_rate: a.sample_rate, channels: 2, scrub: false });
                 i += 2;
             }
             _ => {
-                out.push(Program { first: i, second: None, streams: vec![a.index], sample_rate: a.sample_rate, channels: a.channels });
+                out.push(Program { first: i, second: None, streams: vec![a.index], sample_rate: a.sample_rate, channels: a.channels, scrub: false });
                 i += 1;
             }
         }
@@ -374,20 +410,27 @@ pub struct ProgramResult {
 
 /// Entrée du graphe de filtres pour un programme : le flux, ou les deux flux mono réunis.
 fn source(g: &Program) -> String {
-    match g.streams.as_slice() {
+    let input = match g.streams.as_slice() {
         [a, b] => format!("[0:{a}][0:{b}]amerge=inputs=2,"),
         s => format!("[0:{}]", s[0]),
+    };
+    // Même limite que la passe par flux (`CORRUPT_LIMIT`). Seulement si elle en a trouvé :
+    // `aeval` est lent.
+    if g.scrub {
+        format!("{input}aeval=exprs='if(gt(abs(val(ch)),{CORRUPT_LIMIT}),0,val(ch))':c=same[s];[s]")
+    } else {
+        input
     }
 }
 
 /// Phase, loudness et true peak d'un programme.
-pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program, duration_s: f64, p: &Profile, ctx: &TcCtx, ctl: &Control) -> anyhow::Result<ProgramResult> {
+pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program, duration_s: f64, p: &Profile, ctx: &TcCtx, ctl: &Control, meters: [&crate::control::Meter; 2]) -> anyhow::Result<ProgramResult> {
     let mut ev = Vec::new();
     let name = g.name();
 
     // Phase : corrélation gauche / droite par fenêtres d'une seconde.
     if p.on("phase") && g.channels == 2 && !ctl.cancelled() {
-        let phase = phase_windows(tools, path, container, g, ctl)?;
+        let phase = phase_windows(tools, path, container, g, ctl, meters[0])?;
         let corr = p.v("phase.correlation");
         let bad: Vec<i64> = phase.iter().enumerate().filter(|(_, v)| **v < corr).map(|(i, _)| i as i64).collect();
         for (x, y) in runs(&bad, 0) {
@@ -401,7 +444,7 @@ pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program,
     let mut loudness = None;
     let mut true_peaks = Vec::new();
     if (p.on("loudness") || p.on("true_peak")) && !ctl.cancelled() {
-        let m = measure_program(tools, path, container, g, ctl)?;
+        let m = measure_program(tools, path, container, g, ctl, meters[1])?;
         if let Some(m) = m {
             let tp_db = db(m.true_peaks.iter().cloned().fold(0f32, f32::max) as f64);
             if p.on("true_peak") {
@@ -449,7 +492,7 @@ pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program,
 }
 
 /// Corrélation gauche / droite, une valeur par seconde de programme.
-fn phase_windows(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: &Control) -> anyhow::Result<Vec<f64>> {
+fn phase_windows(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Vec<f64>> {
     let graph = format!("{}asetnsamples=n={}:p=0,aphasemeter=video=0,ametadata=mode=print:key=lavfi.aphasemeter.phase:file=-[o]", source(g), g.sample_rate.max(1));
     let mut child = crate::tools::command(&tools.ffmpeg)
         .args(crate::tools::input_opts(container))
@@ -468,6 +511,8 @@ fn phase_windows(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: 
         }
         if let Some(x) = line.strip_prefix("lavfi.aphasemeter.phase=").and_then(|x| x.trim().parse().ok()) {
             v.push(x);
+            // Une valeur par seconde (fenêtres d'une seconde).
+            meter.at(v.len() as f64);
         }
     }
     let status = child.wait()?;
@@ -487,7 +532,7 @@ struct ProgramMeasure {
 
 /// Une seule lecture : `ebur128` mesure la loudness pendant qu'une copie suréchantillonnée
 /// 4 fois sort en PCM pour le true peak par fenêtre. `None` si l'analyse a été arrêtée.
-fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: &Control) -> anyhow::Result<Option<ProgramMeasure>> {
+fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Option<ProgramMeasure>> {
     let tmp = crate::tools::TempDir::new("r128")?;
     let over = g.sample_rate.max(1) as usize * 4;
     let graph = format!("{}asplit=2[a][b];[a]ebur128=metadata=1:framelog=verbose,ametadata=mode=print:key=lavfi.r128.S:file=s.txt[ao];[b]aresample={over}[bo]", source(g));
@@ -537,6 +582,7 @@ fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, ctl
             }
         }
         pending.drain(..usable);
+        meter.at(peaks.len() as f64 * WIN_S);
     }
     if n > 0 {
         peaks.push(cur);

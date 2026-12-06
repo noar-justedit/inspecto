@@ -23,12 +23,21 @@ You may replace the bundled executables with your own build: inspecto looks for 
 
 inspecto is built with eframe / egui (MIT or Apache-2.0), cpal (Apache-2.0), rfd (MIT),
 serde, serde_json and anyhow (MIT or Apache-2.0), genpdf, printpdf and image (MIT or Apache-2.0,
-PDF report), and winresource (MIT, Windows build only). The full dependency tree (about 190 crates per platform, listed in
+PDF report), rustface (BSD-2-Clause, face detection), and winresource (MIT, Windows build only). The full dependency tree (about 190 crates per platform, listed in
 `Cargo.lock`) uses permissive licences only: MIT, Apache-2.0, Zlib, BSD-2/3-Clause, ISC, 0BSD,
 Unlicense, Unicode-3.0, CC0-1.0, BSL-1.0. Dual-licensed crates are used under their permissive option.
 
 egui's default fonts (crate `epaint_default_fonts`) are distributed under the SIL Open Font
 Licence 1.1 (Hack, Noto Emoji, emoji-icon-font) and the Ubuntu Font Licence 1.0 (Ubuntu-Light).
+
+## Face detection model
+
+The soft-face check uses the SeetaFace frontal face detection model
+(`assets/models/seeta_fd_frontal_v1.0.bin`, embedded in the app) through the Rust port rustface
+(https://github.com/atomashpolskiy/rustface). Copyright (c) 2016, Visual Information Processing
+and Learning (VIPL) group, Institute of Computing Technology, Chinese Academy of Sciences, BSD
+2-Clause licence (`assets/models/SEETAFACE_LICENSE.txt`). Detection runs locally; no picture
+leaves the computer.
 
 ## NSIS
 
@@ -54,4 +63,5 @@ All other copyright (c) for Lucide are held by Lucide Contributors 2022.
 ## Detection methods
 
 The temporal detector and the black border detector are ports of QC scripts written by
-Manuel López (DigitalFrozen).
+Manuel López (DigitalFrozen). The focus checks (sharpest area of a grid, soft face, duration
+before an alert) follow his suggestions.

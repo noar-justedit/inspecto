@@ -19,7 +19,7 @@ Every check can be turned on or off, and tuned, before the analysis.
 |---|---|
 | File | decoding errors and truncated files, bitrate per second, I/P/B frame types, timecode consistency, duplicate files, delivery specification |
 | Motion | repeated frames, freezes, cadence (24 in 25, retimes), isolated black / white / foreign frames, very short shots, dropped frames at regular intervals*, interlacing and field order |
-| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, upscaled picture* |
+| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, soft face*, upscaled picture* |
 | Audio | peaks, clipping, DC offset, silence and muted tracks, dropouts, stereo phase, true peak, loudness against a standard (integrated, short-term, LRA), test tone |
 | Reference | PSNR and SSIM against a source file |
 
@@ -31,16 +31,21 @@ X-OCN, Cinema RAW Light) are not supported yet.
 
 ## Viewer and timeline
 
-Select a file after the analysis:
+Add clips with Browse (or Add folder, or drag and drop), then Analyze. Select a file after the analysis:
 
 - above the picture: file name, timecode and frame number; on the right, one meter per audio track;
 - above the picture, on the right: one meter per audio track; click the meters to switch between sample peak and true peak;
 - zoom: Cmd + wheel (Ctrl + wheel on Windows), Cmd + / Cmd − / Cmd 0, or the − + FIT 1:1 buttons; drag the zoomed picture to pan;
 - transport: IN, previous issue, previous frame, play, next frame, next issue, OUT, loop between IN and OUT;
 - below: the selected issue with its detail, and the full media information;
-- the timeline shows the picture track and one track per audio stream, with every issue at its
-  timecode; click an issue, or anywhere inside its duration, to select it. The same zoom
-  shortcuts and buttons work on the timeline when the pointer is over it.
+- the timeline shows the picture issues, the shots found by the analysis (one thumbnail per
+  shot; click a shot to go to its first frame) and one line per audio channel (A1 L, A1 R, A2…),
+  with every issue at its timecode; click an issue, or anywhere inside its duration, to select
+  it. The same zoom shortcuts and buttons work on the timeline when the pointer is over it;
+- **analysis range**: Range in and Range out (timeline, top right) set the part of the file that
+  counts, at the playhead, to leave out opening titles or end credits. Issues outside are left
+  out of the list, the verdict and the report; Full file brings them back. The range is kept
+  for each file. It is separate from IN and OUT, which only drive playback.
 
 Shortcuts: `Space` play / pause, `J` `K` `L` (reverse, pause, forward; press J or L again for
 ×2, ×4, ×8), `←` `→` frame by frame, `↑` `↓` previous / next issue, `I` `O` IN and OUT, `M` mute.
@@ -103,11 +108,22 @@ named `inspecto_report 2`, and so on. The HTML report contains images of your me
 ```
 inspecto [--profile rushes|master | --preset preset.json] [--enable check] [--disable check]
          [--standard id] [--spec spec.json] [--set setting=value]
-         [--format html,json,csv,pdf] [--reference source.mov] [--out folder] <files or folders>
+         [--format html,json,csv,pdf] [--reference source.mov] [--out folder]
+         [--no-thumbnails] [--dump-sharpness] <files or folders>
 inspecto --list-checks
 inspecto --list-settings
 inspecto --list-standards
 ```
+
+`--dump-sharpness` also writes, for each file, the sharpness of every measured frame, area by
+area (CSV, numbers only, no picture): it helps tuning the focus checks on your own footage.
+
+**Focus.** The picture is cut into a grid of 8 × 6 areas; a frame is as sharp as its sharpest
+area, so an intentionally soft background does not count. inspecto reports a shot with no sharp
+area for at least 3 s (a focus pull is shorter), a shot soft from start to end, a take softer than
+the other takes of the same shot, and a face (frontal, judged once per second) clearly softer than
+another area of the picture for at least 3 s. These checks are experimental and tuned to report
+few, obvious cases.
 
 The exit code is 0 when every file is OK, 1 when something needs checking, 2 on a problem or an
 unreadable file, 3 on a wrong usage or when FFmpeg is not found.

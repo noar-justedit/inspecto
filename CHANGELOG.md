@@ -1,11 +1,55 @@
 # Changelog
 
-## 0.4.1 (2026-12-02)
+## 0.5.2 (2026-12-06)
+
+Code review, fixes only.
+
+Fixed
+- Black borders, letterbox and the active picture height of the delivery spec: after a black frame (a black leader, for example), the measurements were read on the wrong frames, which moved letterbox issues and could create false ones. Each measurement is now read on its own frame.
+- Black borders and letterbox in HD and UHD: the average brightness of each line was wrong (about half its value from 720 px wide), so dark picture edges counted as black bars. The non-black area now gives the same result as before 0.5.0.
+- A black leader, a black slug or any uniform picture held for a while was reported as "Freeze / frame hold" and failed the file. Uniform held frames are no longer a freeze (black is still reported as a dark segment).
+- Animation on twos (each image held two frames) was called "Irregular cadence"; it is now "Regular cadence: each image held 2 frames".
+- The first or last few frames of a file were reported as "Very short shot" or "inserted flat frames".
+- Soft face: a face cut by the edge of the picture was measured on the wrong area.
+- Analysis range: the range set while a batch was running was lost at the end of the batch. Setting Range in after the end of the range now moves the end to the end of the file (and the reverse). A range that no longer fits a re-analysed file is dropped.
+- Saved reports keep the issue numbers shown in the app, and grouped issues only list their occurrences inside the analysis range.
+- Timeline: loudness, true peak and phase of a pair of mono tracks are drawn on both tracks. Files with many audio channels (16-track masters) fit in the panel.
+- Shot thumbnails: the extraction stops when another file is selected or a new analysis starts, and an FFmpeg process that does not answer is stopped after 15 s.
+- The issue counter and the empty-list message take the analysis range into account.
+- Command line: an option without its value is an error instead of being ignored; `--profile` and `--preset` cannot be combined; file names that are not valid UTF-8 are accepted; a sharpness CSV that cannot be written no longer stops the batch.
+
+## 0.5.1 (2026-12-06)
+
+Thanks to Manuel López for testing the Rushes profile on proxies from a current shoot.
+
+Changed
+- Focus is judged on the sharpest area of the picture (grid of 8 × 6 areas, each judged only if it has enough texture), not on the whole centre: an intentionally soft background no longer counts. A loss of focus must last at least 3 s (setting) to be reported, so focus pulls and adjustments pass. Takes are compared with the same measure.
+- Rushes profile: "Silence and muted tracks" is off by default (a quiet set and unused channels are normal on a shoot). Clipping, DC offset and dropouts stay on.
+- Silence: the level under which a track counts as muted can be set (-70 dBFS by default).
+
+New
+- **Soft face** (experimental, Rushes): a frontal face whose eyes stay clearly softer than another area of the picture for at least 3 s (focus on the background?). One picture per second; local face detection (SeetaFace), nothing leaves the computer.
+- **Soft focus over the whole shot** (experimental): no sharp area in the whole shot although the picture has texture.
+- Command line: `--dump-sharpness` writes the sharpness of every measured frame, area by area (CSV, numbers only), to tune the focus checks.
+
+## 0.5.0 (2026-12-04)
 
 Fixed
 - "Picture measurements could not run" on every file on Mac and Windows: the measurements used an FFmpeg filter (cropdetect) that is missing from the LGPL FFmpeg shipped with inspecto. Legal range, saturation, RGB gamut, log look, black and white, repeated lines, interlace, black borders, letterbox and the active picture height of the delivery spec were not checked. The non-black area is now measured with LGPL filters only, with the same result.
+- False "Freeze / frame hold" and "Repeated frame" on dark, low-contrast shots that move slowly (camera rushes in H.264 / H.265): the frame-to-frame difference of real movement stayed under the fixed threshold. A repeat must now also be clearly closer to its neighbour than the other frames of the passage are to each other; real freezes and 2:2 cadences are still found.
+
+New
+- Timeline: a **Shots** track with the shots found by the analysis and one thumbnail per shot (click a shot to go to it).
+- **Analysis range** (Range in / Range out on the timeline): issues outside it, in opening titles or end credits for example, are left out of the list, the verdict and the report. Kept for each file, separate from playback IN and OUT.
+- **Corrupted audio samples**: samples far above full scale (over +12 dBFS, seen at the start of phone recordings) are a separate issue, and no longer count as clipping or in the peak, loudness and true peak.
+- **Browse** button to add clips (also shown in the empty file list).
+- **Isolated near-black frame** (experimental): a near-black frame with grain inserted in a dark shot, darker than both neighbours.
 
 Changed
+- Repeated frames, freezes: the issue now starts at the first copy (A-B-B-C: the second B), the frame to replace in an edit.
+- A frame identical to the one before, pixel for pixel on the whole picture, is always a repeat, whatever the sensitivity; the sensitivity only applies to nearly identical frames.
+- One issue per anomaly: a cadence (24 in 25, retime) covers its whole shot with every repeated frame marked, takes in a lone repeat that follows its rhythm, and is no longer also reported as frames dropped at regular intervals; inserted flat frames (red, grey…) are one issue, no longer also a repeated frame. Three repeats are enough for a cadence when they are exact copies or one per second.
+- Progress bar: follows the slowest pass (it no longer waits at 99 % while the picture measurements or the audio finish).
 - Timeline: one line per audio channel (A1 L, A1 R, A2...), channels of the same track grouped together. An issue found on one channel (clipping, DC offset, silence...) is drawn on that channel's line; an issue about the whole track spans all its lines. The JSON report gives the channel of each issue (`channel`).
 
 Build

@@ -1,5 +1,6 @@
-//! Timeline : une piste Image pour les défauts d'image, une piste par flux audio (forme d'onde
-//! et défauts audio de cette piste), une règle de TC et la tête de lecture.
+//! Timeline : une piste Image pour les défauts d'image, une piste des plans (vignettes), une ligne
+//! par canal audio (forme d'onde et défauts de ce canal), la zone d'analyse, une règle de TC et la
+//! tête de lecture.
 //! Clic sur un défaut : sélection et déplacement ; clic ou glisser ailleurs : déplacement.
 
 use crate::draw::*;
@@ -28,6 +29,11 @@ impl Default for TimelineState {
 }
 
 pub const MAX_ZOOM: f32 = 256.0;
+
+/// Largeur d'un bouton texte selon son libellé (anglais ou français).
+fn label_width(text: &str) -> f32 {
+    (text.chars().count() as f32 * 7.0 + 20.0).max(56.0)
+}
 
 impl TimelineState {
     /// Change le zoom en gardant l'image `around` au même endroit de l'écran.
@@ -60,6 +66,10 @@ pub enum Action {
     Scrub(i64),
     Select(usize),
     Track(usize),
+    /// Zone d'analyse : début ou fin à la tête de lecture, ou toute la durée.
+    RangeIn,
+    RangeOut,
+    RangeClear,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -75,6 +85,8 @@ pub fn show(
     selected: Option<usize>,
     track: usize,
     marks: (Option<i64>, Option<i64>),
+    thumbs: &[Option<egui::TextureId>],
+    range: Option<(i64, i64)>,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     let total = total.max(1);
@@ -117,6 +129,19 @@ pub fn show(
             }
             if icon_button(ui, Icon::ZoomOut, t(lang, if cfg!(target_os = "macos") { "Zoom out (Cmd + wheel)" } else { "Zoom out (Ctrl + wheel)" }), false, st.zoom > 1.0) {
                 st.zoom_by(0.5, Some(playhead as f64), total);
+            }
+            // Zone d'analyse (indépendante de IN / OUT de lecture). De droite à gauche.
+            ui.add_space(12.0);
+            if range.is_some() && text_button(ui, t(lang, "Full file"), t(lang, "Count the issues of the whole file again"), Vec2::new(label_width(t(lang, "Full file")), 28.0), false) {
+                actions.push(Action::RangeClear);
+            }
+            // Allumé quand ce bout de la zone est posé (pas au début ou à la fin du fichier).
+            let (in_set, out_set) = range.map(|(a, b)| (a > 0, b < total - 1)).unwrap_or((false, false));
+            if text_button(ui, t(lang, "Range out"), t(lang, "End of the analysis range at the playhead: issues after it are left out"), Vec2::new(label_width(t(lang, "Range out")), 28.0), out_set) {
+                actions.push(Action::RangeOut);
+            }
+            if text_button(ui, t(lang, "Range in"), t(lang, "Start of the analysis range at the playhead: issues before it are left out"), Vec2::new(label_width(t(lang, "Range in")), 28.0), in_set) {
+                actions.push(Action::RangeIn);
             }
         });
     });
@@ -177,11 +202,18 @@ pub fn show(
     let row_h = 12.0;
     let ruler_h = 18.0;
     let pic_h = (rows as f32 * row_h + 6.0).max(26.0);
+    // Piste des plans (vignette au début de chaque plan), sous la piste Image.
+    let shots = &r.shot_list;
+    let shot_h = if shots.is_empty() { 0.0 } else { 40.0 };
+    let shot_gap = if shots.is_empty() { 0.0 } else { 6.0 };
     // Les canaux d'une même piste sont serrés (2 px), les pistes séparées de 6 px.
     let (gap_track, gap_channel) = (6.0, 2.0);
     let n_lanes = channel_lanes.len();
     let gaps = gap_track * (tracks as f32 + 1.0) + gap_channel * n_lanes.saturating_sub(tracks) as f32;
-    let audio_h = if n_lanes > 0 { ((rect.height() - pic_h - ruler_h - gaps) / n_lanes as f32).max(12.0) } else { 0.0 };
+    // Beaucoup de canaux (master à 16 pistes) : les lignes se serrent jusqu'à 4 px pour que tout
+    // tienne dans le panneau ; sous 12 px, seul le nom de la piste est écrit (« A1 »).
+    let audio_h = if n_lanes > 0 { ((rect.height() - pic_h - shot_h - shot_gap - ruler_h - gaps) / n_lanes as f32).max(4.0) } else { 0.0 };
+    let compact = audio_h < 12.0;
     let p = ui.painter_at(rect.expand(6.0));
 
     // lanes[0] : piste Image ; ensuite un canal par ligne, dans l'ordre de `channel_lanes`.
@@ -192,12 +224,52 @@ pub fn show(
     p.text(Pos2::new(rect.left(), lr.center().y), Align2::LEFT_CENTER, t(lang, "Picture"), egui::FontId::proportional(11.5), TEXT3);
     lanes.push(lr);
     y += pic_h + gap_track;
+    if !shots.is_empty() {
+        let sl = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + shot_h));
+        p.text(Pos2::new(rect.left(), sl.center().y), Align2::LEFT_CENTER, t(lang, "Shots"), egui::FontId::proportional(11.5), TEXT3);
+        let clip = p.with_clip_rect(sl.intersect(p.clip_rect()));
+        clip.rect_filled(sl, CornerRadius::same(8), INS);
+        let thumb_w = shot_h * 16.0 / 9.0;
+        for (k, (a, b)) in shots.iter().enumerate() {
+            // Chaque plan est un bloc sur fond surélevé, séparé du suivant par 2 px (pas de filet).
+            let (xa, xb) = (fx(*a as f64).max(x0), (fx((*b + 1) as f64) - 2.0).min(x1));
+            if xb <= x0 || xa >= x1 || xb - xa < 1.0 {
+                continue;
+            }
+            let blk = Rect::from_min_max(Pos2::new(xa, sl.top()), Pos2::new(xb, sl.bottom()));
+            clip.rect_filled(blk, CornerRadius::same(4), RAISE);
+            if let Some(Some(tex)) = thumbs.get(k) {
+                let img = Rect::from_min_size(blk.min, Vec2::new(thumb_w, shot_h));
+                clip.with_clip_rect(blk.intersect(sl)).image(*tex, img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+            }
+            if xb - xa > thumb_w + 30.0 {
+                clip.text(Pos2::new(xa + thumb_w + 6.0, blk.bottom() - 4.0), Align2::LEFT_BOTTOM, format!("{}", k + 1), mono(10.5), TEXT3);
+            }
+        }
+        // Clic sur un plan : la tête de lecture va à sa première image.
+        let sresp = ui.interact(sl, ui.scope_id().with("shots"), Sense::click());
+        if let Some(pos) = sresp.interact_pointer_pos().filter(|_| sresp.clicked()) {
+            let f = xf(pos.x);
+            if let Some((a, _)) = shots.iter().find(|(a, b)| f >= *a && f <= *b) {
+                actions.push(Action::Seek(*a));
+            }
+        }
+        y += shot_h + shot_gap;
+    }
+    let mut next_label_y = f32::MIN;
     for (k, (tk, _, name)) in channel_lanes.iter().enumerate() {
         let lr = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + audio_h));
         p.rect_filled(lr, CornerRadius::same(8), INS);
         let label_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(x0 - 4.0, y + audio_h));
         let listening = tk - 1 == track;
-        p.text(label_rect.left_center(), Align2::LEFT_CENTER, name, mono(11.0), if listening { TEXT } else { TEXT3 });
+        let first_of_track = k == 0 || channel_lanes[k - 1].0 != *tk;
+        if !compact {
+            p.text(label_rect.left_center(), Align2::LEFT_CENTER, name, mono(11.0), if listening { TEXT } else { TEXT3 });
+        } else if first_of_track && y >= next_label_y {
+            // Les noms qui se chevaucheraient sont sautés (une piste sur deux, sur trois…).
+            p.text(label_rect.left_top(), Align2::LEFT_TOP, format!("A{tk}"), mono(10.0), if listening { TEXT } else { TEXT3 });
+            next_label_y = y + 12.0;
+        }
         let lresp = ui.interact(label_rect, ui.scope_id().with(("lane", k)), Sense::click()).on_hover_text(t(lang, "Listen to this track"));
         if lresp.clicked() {
             actions.push(Action::Track(tk - 1));
@@ -207,10 +279,21 @@ pub fn show(
         y += audio_h + if last_of_track { gap_track } else { gap_channel };
     }
     // Rectangle d'un défaut audio : la ligne de son canal, ou toutes les lignes de sa piste.
-    let audio_rect = |tk: u32, ch: Option<u32>| -> Option<Rect> {
+    // Deux pistes mono voisines sont mesurées ensemble (loudness, true peak, phase) : un défaut de
+    // ce programme couvre les lignes des deux pistes.
+    let pairs: Vec<(usize, usize)> = r
+        .media
+        .as_ref()
+        .map(|m| inspecto_core::audio::programs(&m.audio).iter().filter_map(|g| g.second.map(|s| (g.first + 1, s + 1))).collect())
+        .unwrap_or_default();
+    let audio_rect = |e: &inspecto_core::event::Event| -> Option<Rect> {
+        let tk = e.track? as usize;
+        let program = matches!(e.check.as_str(), "loudness" | "true_peak" | "phase");
+        let partner = if program && e.channel.is_none() { pairs.iter().find(|p| p.0 == tk).map(|p| p.1) } else { None };
         let mut out: Option<Rect> = None;
         for (k, (t2, c, _)) in channel_lanes.iter().enumerate() {
-            if *t2 == tk as usize && ch.is_none_or(|ch| ch as usize == c + 1) {
+            let on_track = *t2 == tk || Some(*t2) == partner;
+            if on_track && e.channel.is_none_or(|ch| ch as usize == c + 1) {
                 out = Some(out.map_or(lanes[k + 1], |o| o.union(lanes[k + 1])));
             }
         }
@@ -256,7 +339,7 @@ pub fn show(
         if !shown(i) || e.start_frame < 0 || (e.end_frame as f64) < st.offset || (e.start_frame as f64) > st.offset + span {
             continue;
         }
-        let (lane, lr) = match e.track.and_then(|tk| audio_rect(tk, e.channel)) {
+        let (lane, lr) = match audio_rect(e) {
             Some(lr) => (1, lr),
             None => (0, lanes[0]),
         };
@@ -335,6 +418,20 @@ pub fn show(
         }
     }
 
+    // Hors zone d'analyse : assombri.
+    if let Some((a, b)) = range {
+        let (top, bottom) = (rect.top(), ry);
+        let shade = egui::Color32::from_black_alpha(150);
+        let xa = fx(a as f64).clamp(x0, x1);
+        let xb = fx((b + 1) as f64).clamp(x0, x1);
+        if xa > x0 {
+            p.rect_filled(Rect::from_min_max(Pos2::new(x0, top), Pos2::new(xa, bottom)), CornerRadius::ZERO, shade);
+        }
+        if xb < x1 {
+            p.rect_filled(Rect::from_min_max(Pos2::new(xb, top), Pos2::new(x1, bottom)), CornerRadius::ZERO, shade);
+        }
+    }
+
     // Tête de lecture.
     let xp = fx(playhead as f64);
     if xp >= x0 && xp <= x1 {
@@ -367,9 +464,9 @@ pub fn show(
 
 /// Défaut dont la durée contient `frame`. Priorité à la piste sous le pointeur, puis à
 /// n'importe quelle piste ; entre plusieurs candidats, le plus court (le plus précis).
-fn issue_at(r: &FileReport, visible: &[bool], picture: &Rect, audio_rect: &dyn Fn(u32, Option<u32>) -> Option<Rect>, pos: Pos2, frame: i64) -> Option<usize> {
+fn issue_at(r: &FileReport, visible: &[bool], picture: &Rect, audio_rect: &dyn Fn(&inspecto_core::event::Event) -> Option<Rect>, pos: Pos2, frame: i64) -> Option<usize> {
     // Ligne (ou groupe de lignes) d'un défaut : sa piste audio et son canal, sinon la piste Image.
-    let rect_of = |i: usize| r.events[i].track.and_then(|tk| audio_rect(tk, r.events[i].channel)).unwrap_or(*picture);
+    let rect_of = |i: usize| audio_rect(&r.events[i]).unwrap_or(*picture);
     let inside = |l: Rect| pos.y >= l.top() && pos.y <= l.bottom();
     let covering: Vec<usize> = (0..r.events.len())
         .filter(|&i| {

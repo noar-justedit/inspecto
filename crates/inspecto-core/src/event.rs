@@ -137,8 +137,11 @@ pub fn runs(frames: &[i64], gap: i64) -> Vec<(i64, i64)> {
 pub fn group(events: Vec<Event>, gap: i64, ctx: &TcCtx) -> Vec<Event> {
     let mut out: Vec<Event> = Vec::new();
     for e in events {
+        // Une cadence couvre déjà son plan, avec ses occurrences : pas de regroupement.
+        let shot_wide = e.check == "temporal.cadence" || e.check == "temporal.dropped_cadence";
         let same = |g: &Event| {
-            g.start_frame >= 0 && e.start_frame >= 0 && g.check == e.check && g.label == e.label && g.severity == e.severity && g.track == e.track && g.channel == e.channel && g.experimental == e.experimental && e.start_frame - g.end_frame <= gap
+            !shot_wide
+                && g.start_frame >= 0 && e.start_frame >= 0 && g.check == e.check && g.label == e.label && g.severity == e.severity && g.track == e.track && g.channel == e.channel && g.experimental == e.experimental && e.start_frame - g.end_frame <= gap
         };
         match out.iter_mut().rev().find(|g| same(g)) {
             Some(g) => {
@@ -164,7 +167,7 @@ mod tests {
     #[test]
     fn regroupement_des_evenements_repetes() {
         let ctx = TcCtx { base: TcBase { fps: 25, drop: false }, start: 0, rate: 25.0 };
-        let ev = |a: i64, label: &str| ctx.event("temporal.cadence", Severity::Warning, a, a + 1, label, "d");
+        let ev = |a: i64, label: &str| ctx.event("temporal.repeat", Severity::Warning, a, a + 1, label, "d");
         let g = group(vec![ev(100, "Irregular cadence"), ev(140, "Irregular cadence"), ev(150, "Repeated frame"), ev(200, "Irregular cadence"), ev(900, "Irregular cadence")], 75, &ctx);
         // 100, 140 et 200 réunis ; l'événement différent et l'événement lointain restent seuls.
         assert_eq!(g.len(), 3);

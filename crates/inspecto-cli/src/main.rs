@@ -19,8 +19,11 @@ const USAGE: &str = "usage: inspecto [options] <files or folders>...
   --format <list>           report formats, comma separated: html,json,csv,pdf (default html,json,csv)
   --reference <file>        source file for the 'compare' check
   --out <folder>            report folder (default: current folder)
-  --name <stem>             report file name (default: inspecto_report)
+  --name <stem>             report file name (default: inspecto_report; an existing report
+                            with that name is replaced)
   --no-thumbnails           skip event thumbnails
+  --dump-sharpness          also write the sharpness of every measured frame, area by area
+                            (<report name>_sharpness_<file>.csv: numbers only, no picture)
   --list-checks             list check identifiers
   --list-settings           list detection settings and their defaults
   --list-standards          list loudness standards
@@ -37,8 +40,22 @@ fn main() {
     }
 }
 
+/// Valeur obligatoire d'une option (texte).
+fn value(args: &mut impl Iterator<Item = std::ffi::OsString>, opt: &str) -> anyhow::Result<String> {
+    let v = args.next().ok_or_else(|| anyhow::anyhow!("{opt} expects a value"))?;
+    v.into_string().map_err(|_| anyhow::anyhow!("{opt}: value is not valid text"))
+}
+
+/// Valeur obligatoire d'une option (chemin : accepte les noms non UTF-8).
+fn path_value(args: &mut impl Iterator<Item = std::ffi::OsString>, opt: &str) -> anyhow::Result<PathBuf> {
+    args.next().map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("{opt} expects a path"))
+}
+
 fn run() -> anyhow::Result<i32> {
-    let mut args = std::env::args().skip(1);
+    // args_os : un chemin dont le nom n'est pas en UTF-8 (vieux volume, Windows) reste utilisable.
+    let mut args = std::env::args_os().skip(1);
+    let mut preset_given = false;
+    let mut profile_given = false;
     let mut base = Profile::new(ProfileKind::Rushes);
     let (mut standard, mut spec): (Option<String>, Option<PathBuf>) = (None, None);
     let (mut enable, mut disable) = (Vec::new(), Vec::new());
@@ -48,33 +65,43 @@ fn run() -> anyhow::Result<i32> {
     let mut out = PathBuf::from(".");
     let mut name = "inspecto_report".to_string();
     let mut thumbs = true;
+    let mut dump = false;
     let mut inputs = Vec::new();
-    while let Some(a) = args.next() {
+    while let Some(raw) = args.next() {
+        let Some(a) = raw.to_str().map(str::to_owned) else {
+            inputs.push(PathBuf::from(raw));
+            continue;
+        };
         match a.as_str() {
             "--profile" => {
-                base = match args.next().as_deref() {
-                    Some("master") => Profile::new(ProfileKind::Master),
-                    Some("rushes") => Profile::new(ProfileKind::Rushes),
-                    other => anyhow::bail!("unknown profile {} (rushes, master)", other.unwrap_or("")),
+                // Un préréglage contient déjà son profil : les deux ensemble seraient ambigus.
+                anyhow::ensure!(!preset_given, "--profile and --preset cannot be combined");
+                profile_given = true;
+                base = match value(&mut args, &a)?.as_str() {
+                    "master" => Profile::new(ProfileKind::Master),
+                    "rushes" => Profile::new(ProfileKind::Rushes),
+                    other => anyhow::bail!("unknown profile {other} (rushes, master)"),
                 }
             }
             "--enable" | "--disable" => {
-                let id = args.next().unwrap_or_default();
+                let id = value(&mut args, &a)?;
                 if !CATALOG.iter().any(|d| d.id == id) {
                     anyhow::bail!("unknown check {id} (see --list-checks)");
                 }
                 if a == "--enable" { enable.push(id) } else { disable.push(id) }
             }
             "--standard" => {
-                let id = args.next().unwrap_or_default();
+                let id = value(&mut args, &a)?;
                 if inspecto_core::loudness::standard(&id).is_none() {
                     anyhow::bail!("unknown loudness standard {id} (see --list-standards)");
                 }
                 standard = Some(id);
             }
-            "--spec" => spec = args.next().map(PathBuf::from),
+            "--spec" => spec = Some(path_value(&mut args, &a)?),
             "--preset" => {
-                let f = PathBuf::from(args.next().unwrap_or_default());
+                anyhow::ensure!(!profile_given, "--profile and --preset cannot be combined");
+                preset_given = true;
+                let f = path_value(&mut args, &a)?;
                 let txt = std::fs::read_to_string(&f).map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?;
                 base = inspecto_core::preset::Preset::from_json(&txt).map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?.profile;
             }
@@ -85,7 +112,7 @@ fn run() -> anyhow::Result<i32> {
                 return Ok(0);
             }
             "--format" => {
-                let list = args.next().unwrap_or_default();
+                let list = value(&mut args, &a)?;
                 formats = report::Formats { html: false, json: false, csv: false, pdf: false };
                 for f in list.split(',') {
                     match f.trim() {
@@ -98,7 +125,7 @@ fn run() -> anyhow::Result<i32> {
                 }
             }
             "--set" => {
-                let s = args.next().unwrap_or_default();
+                let s = value(&mut args, &a)?;
                 let (k, v) = s.split_once('=').ok_or_else(|| anyhow::anyhow!("--set expects setting=value"))?;
                 if param(k).is_none() {
                     anyhow::bail!("unknown setting {k} (see --list-settings)");
@@ -113,10 +140,11 @@ fn run() -> anyhow::Result<i32> {
                 }
                 return Ok(0);
             }
-            "--reference" => reference = args.next().map(PathBuf::from),
-            "--out" => out = args.next().map(PathBuf::from).unwrap_or(out),
-            "--name" => name = args.next().unwrap_or(name),
+            "--reference" => reference = Some(path_value(&mut args, &a)?),
+            "--out" => out = path_value(&mut args, &a)?,
+            "--name" => name = value(&mut args, &a)?,
             "--no-thumbnails" => thumbs = false,
+            "--dump-sharpness" => dump = true,
             "--list-checks" => {
                 for d in CATALOG {
                     println!("{:14} {:10} {}{}", d.id, d.group, d.label, if d.experimental { " (experimental)" } else { "" });
@@ -128,7 +156,7 @@ fn run() -> anyhow::Result<i32> {
                 return Ok(0);
             }
             opt if opt.starts_with("--") => anyhow::bail!("unknown option {opt}\n{USAGE}"),
-            _ => inputs.push(PathBuf::from(a)),
+            _ => inputs.push(PathBuf::from(raw)),
         }
     }
     for i in &inputs {
@@ -161,21 +189,35 @@ fn run() -> anyhow::Result<i32> {
     if reference.is_some() {
         profile.set("compare", true);
     }
+    if dump {
+        inspecto_core::sharpness::DUMP.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::fs::create_dir_all(&out)?;
+    }
     let tools = Tools::locate()?;
     let ctl = Control::new();
     let mut reports = Vec::new();
     for f in &files {
         let r = analyze::analyze_file(&tools, f, &profile, reference.as_deref(), &|_| {}, &ctl);
         eprintln!(
-            "{:<40} {:>8?}  {} errors, {} warnings, {} info  ({:.1} s){}",
+            "{:<40} {:>8}  {} errors, {} warnings, {} info  ({:.1} s){}",
             r.name,
-            r.verdict,
+            format!("{:?}", r.verdict),
             r.count(inspecto_core::event::Severity::Error),
             r.count(inspecto_core::event::Severity::Warning),
             r.count(inspecto_core::event::Severity::Info),
             r.seconds,
             r.error.as_ref().map(|e| format!("  {e}")).unwrap_or_default()
         );
+        if let Some(csv) = &r.sharpness_dump {
+            let stem = std::path::Path::new(&r.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let csv_only = report::Formats { html: false, json: false, csv: true, pdf: false };
+            let p = out.join(format!("{}.csv", report::free_stem(&out, &format!("{name}_sharpness_{stem}"), csv_only)));
+            // Une mesure qui ne s'écrit pas ne doit pas faire perdre l'analyse du lot.
+            match p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&p, csv)) {
+                Ok(()) => eprintln!("sharpness: {}", p.display()),
+                Err(e) => eprintln!("sharpness: could not write {}: {e}", p.display()),
+            }
+        }
         reports.push(r);
     }
     analyze::batch_checks(&mut reports, &profile);

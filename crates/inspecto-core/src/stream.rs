@@ -85,7 +85,7 @@ fn probe_lines(tools: &Tools, path: &Path, stream: u32, entries: &str, ctl: &Con
     Ok(())
 }
 
-pub fn analyze(tools: &Tools, path: &Path, v: &VideoStream, ctl: &Control) -> anyhow::Result<StreamInfo> {
+pub fn analyze(tools: &Tools, path: &Path, v: &VideoStream, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<StreamInfo> {
     let mut packets = Vec::new();
     let mut last_t = 0f64;
     probe_lines(tools, path, v.index, "packet=pts_time,dts_time,size,flags", ctl, |line| {
@@ -95,6 +95,7 @@ pub fn analyze(tools: &Tools, path: &Path, v: &VideoStream, ctl: &Control) -> an
         }
         let t = f[0].parse::<f64>().or_else(|_| f[1].parse::<f64>()).unwrap_or(last_t);
         last_t = t;
+        meter.at(t);
         packets.push((t, f[2].parse().unwrap_or(0.0), f.get(3).is_some_and(|x| x.contains('K'))));
     })?;
     let frame_s = if v.frame_rate > 0.0 { 1.0 / v.frame_rate } else { 0.04 };

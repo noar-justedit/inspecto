@@ -60,10 +60,11 @@ pub const CATALOG: &[CheckDef] = &[
     c("letterbox", "Picture", "Letterbox size changes", "Variation de letterbox", "Black bars whose size changes during the programme (misplaced scope bars).", "Bandes noires dont la taille change en cours de programme (barres scope mal placées).", true, false, true),
     // Utile sur des transferts de bandes ; bruyant sur du graphisme (aplats) : décoché par défaut.
     c("vrep", "Picture", "Repeated lines (tape transfers)", "Lignes répétées (transferts de bandes)", "Lines identical to their neighbour: tape dropouts or line doubling.", "Lignes identiques à leur voisine : pertes de bande ou doublement de lignes.", false, false, false),
-    c("sharpness", "Picture", "Loss of focus", "Perte de netteté", "Sharpness drop within a shot, or a take softer than the other takes.", "Netteté qui chute dans un plan, ou prise plus molle que les autres.", true, true, false),
+    c("sharpness", "Picture", "Loss of focus", "Perte de netteté", "No sharp area for several seconds within a shot, a shot soft from start to end, or a take softer than the other takes. Judged on the sharpest area of the picture: an intentionally soft background does not count.", "Aucune zone nette pendant plusieurs secondes dans un plan, plan mou d'un bout à l'autre, ou prise plus molle que les autres. Jugé sur la zone la plus nette de l'image : un arrière-plan flou volontaire ne compte pas.", true, true, false),
+    c("faces", "Picture", "Soft face", "Visage flou", "A face (eyes) clearly softer than another area of the picture for several seconds: focus on the background? Frontal faces only, one picture per second.", "Un visage (les yeux) nettement plus flou qu'une autre zone de l'image pendant plusieurs secondes : point sur le fond ? Visages de face seulement, une image par seconde.", true, true, false),
     c("upscale", "Picture", "Upscaled picture", "Image agrandie (upscale)", "Very little fine detail for the resolution: enlarged from a smaller size.", "Très peu de détail fin pour la définition : image agrandie.", true, false, true),
     c("audio_levels", "Audio", "Peaks, clipping, DC offset", "Crêtes, saturation, décalage DC", "Peak and RMS levels, samples at full scale, constant DC offset.", "Niveaux crête et RMS, échantillons à pleine échelle, décalage DC constant.", false, true, true),
-    c("silence", "Audio", "Silence and muted tracks", "Silences et pistes muettes", "Long silences, and tracks with no signal at all.", "Longs silences, et pistes sans aucun signal.", false, true, true),
+    c("silence", "Audio", "Silence and muted tracks", "Silences et pistes muettes", "Long silences, and tracks with no signal at all.", "Longs silences, et pistes sans aucun signal.", false, false, true),
     c("dropouts", "Audio", "Audio dropouts", "Coupures audio", "Short holes (100 to 500 ms) in a signal present before and after.", "Trous courts (100 à 500 ms) dans un signal présent avant et après.", false, true, true),
     c("phase", "Audio", "Phase (stereo)", "Phase (stéréo)", "Left and right channels in opposition for 2 seconds or more.", "Canaux gauche et droit en opposition pendant au moins 2 secondes.", false, false, true),
     c("true_peak", "Audio", "True peak", "True peak", "Inter-sample peaks above the limit, located on the timeline (4x oversampling, ITU-R BS.1770).", "Crêtes inter-échantillons au-dessus de la limite, situées sur la timeline (suréchantillonnage 4x, ITU-R BS.1770).", false, false, true),
@@ -152,10 +153,17 @@ pub const PARAMS: &[ParamDef] = &[
     pd("bw.min_s", "bw", "Minimum duration", "Durée minimale", "s", 2, (0.04, 60.0), (1.0, 1.0), Lower, Mul(2.0)),
     pd("vrep.ratio", "vrep", "Repeated lines from", "Lignes répétées à partir de", "%", 0, (5.0, 94.0), (40.0, 40.0), Lower, Mul(1.3)),
     pd("sharpness.drop", "sharpness", "Soft below", "Mou en dessous de", "%", 0, (5.0, 95.0), (45.0, 45.0), Higher, Mul(1.3)),
+    pd("sharpness.min_s", "sharpness", "Minimum duration", "Durée minimale", "s", 1, (0.5, 60.0), (3.0, 3.0), Lower, Mul(2.0)),
+    // Mesuré sur une photo réduite en 1080p : nette 1,48 ; flou de 1,5 px 0,22 ; 2,5 px 0,05 (0,10
+    // avec du grain) ; 4 px 0,015 (0,09 avec du grain). 0,12 : seulement les plans franchement mous.
+    pd("sharpness.global_min", "sharpness", "Whole shot soft below", "Plan entier mou sous", "", 3, (0.0, 1.0), (0.12, 0.12), Higher, Mul(1.5)),
+    pd("faces.ratio", "faces", "Face softer than", "Visage plus flou que", "%", 0, (5.0, 95.0), (35.0, 35.0), Higher, Mul(1.3)),
+    pd("faces.min_s", "faces", "Minimum duration", "Durée minimale", "s", 1, (1.0, 60.0), (3.0, 3.0), Lower, Mul(2.0)),
     pd("upscale.ratio", "upscale", "Detail ratio below", "Rapport de détail sous", "", 2, (0.05, 0.9), (0.28, 0.28), Higher, Mul(1.2)),
     pd("audio_levels.dc", "audio_levels", "DC offset above", "Décalage DC au-dessus de", "", 3, (0.001, 0.5), (0.01, 0.01), Lower, Mul(2.0)),
     pd("silence.level", "silence", "Silence below", "Silence sous", "dBFS", 0, (-120.0, -20.0), (-60.0, -60.0), Higher, Add(6.0)),
     pd("silence.min_s", "silence", "Minimum duration", "Durée minimale", "s", 1, (0.1, 600.0), (5.0, 2.0), Lower, Mul(2.0)),
+    pd("silence.muted", "silence", "Muted track below", "Piste muette sous", "dBFS", 0, (-120.0, -20.0), (-70.0, -70.0), Higher, Add(6.0)),
     pd("dropouts.level", "dropouts", "Gap below", "Trou sous", "dBFS", 0, (-120.0, -20.0), (-70.0, -70.0), Higher, Add(6.0)),
     pd("dropouts.max_ms", "dropouts", "Longest gap", "Trou le plus long", "ms", 0, (100.0, 5000.0), (500.0, 500.0), Higher, Mul(2.0)),
     pd("phase.correlation", "phase", "Correlation below", "Corrélation sous", "", 2, (-1.0, 0.9), (-0.3, -0.3), Higher, Add(0.15)),
@@ -377,6 +385,9 @@ mod tests {
         assert!(r.on("sharpness") && !m.on("sharpness"));
         assert!(m.on("loudness") && !r.on("loudness"));
         assert!(!r.on("compare") && !m.on("compare"));
+        // Retour de Manuel : sur un tournage, un silence n'est pas un défaut.
+        assert!(!r.on("silence") && m.on("silence"));
+        assert!(r.on("faces") && !m.on("faces"));
     }
 
     #[test]

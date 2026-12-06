@@ -1,24 +1,46 @@
-//! Netteté (perte de mise au point) et détection d'image agrandie (upscale). Expérimental.
+//! Netteté (mise au point) et détection d'image agrandie (upscale). Expérimental.
 //!
-//! Mesure : variance du Laplacien sur le centre de l'image (2/3 de la largeur et de la hauteur),
-//! à pleine résolution et sur une version réduite de moitié. Une image nette a beaucoup de détail
-//! fin ; une image agrandie n'a presque pas de détail plus fin que sa définition d'origine, donc
-//! un rapport « pleine / demi » anormalement bas.
+//! Mise au point (d'après Manuel López) : avec un grand capteur, une bonne part de l'image est
+//! floue volontairement. On ne juge donc pas l'image entière : elle est découpée en une grille de
+//! cases (GRID_W × GRID_H) ; la netteté de chaque case est la part de détail fin dans sa texture
+//! (variance du Laplacien / variance des pixels, sur l'image réduite de moitié pour atténuer le
+//! grain), et seulement si la case a assez de texture pour en juger. La netteté d'une image est
+//! celle de sa meilleure zone (bloc de 2 × 2 cases). Un visage net sur un fond flou est une image
+//! nette.
 //!
-//! Un seuil absolu ne marche pas d'un plan à l'autre (texture, décor). On compare donc :
-//! - dans un plan : chute durable par rapport aux meilleures images du même plan ;
-//! - entre fichiers : prises d'un même plan (voir `report::compare_takes`).
+//! Alertes, prudentes (Manuel : peu d'alertes, mais sûres) :
+//! - dans un plan : la meilleure zone reste molle au moins `sharpness.min_s` secondes par rapport
+//!   aux meilleures images du plan (une bascule de point plus courte ne compte pas) ;
+//! - plan entier mou : aucune zone nette de tout le plan alors que l'image a de la texture ;
+//! - entre fichiers : prise plus molle que les autres prises du même plan (`analyze::batch_checks`) ;
+//! - visage flou alors qu'une autre zone est nette (`faces.rs`).
+//!
+//! Upscale : variance du Laplacien du centre de l'image à pleine résolution et à demi-résolution ;
+//! une image agrandie n'a presque pas de détail plus fin que sa définition d'origine.
 
 use crate::event::{runs, Event, Severity, TcCtx};
 
 pub const SAMPLE_EVERY: i64 = 2;
 
-#[derive(Clone, Copy, Debug)]
+/// Garder les mesures image par image dans le rapport (`--dump-sharpness`), pour régler les seuils.
+pub static DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const GRID_W: usize = 8;
+pub const GRID_H: usize = 6;
+/// Écart type minimal (niveaux 8 bits) pour qu'une case ait assez de texture pour être jugée.
+pub const TEXTURE_STD: f32 = 6.0;
+/// Il faut au moins ce nombre de cases texturées pour juger une image.
+pub const MIN_TEXTURED: usize = 6;
+
+#[derive(Clone, Debug)]
 pub struct Sample {
     pub frame: i64,
     pub lap: f64,
     pub lap_half: f64,
     pub luma: f64,
+    /// Netteté de la meilleure zone (None : pas assez de texture pour juger).
+    pub focus: Option<f64>,
+    /// Netteté de chaque case, ligne par ligne (NaN : case sans assez de texture).
+    pub tiles: [f32; GRID_W * GRID_H],
 }
 
 fn lap_var(px: &[f32], w: usize, h: usize) -> f64 {
@@ -62,6 +84,91 @@ pub fn measure(luma: &[u8], w: usize, h: usize) -> (f64, f64, f64) {
     (lap_var(&full, cw, ch), lap_var(&half, hw, hh), sum / (cw * ch) as f64)
 }
 
+/// Netteté d'une région d'une image en niveaux de gris (f32) : variance du Laplacien rapportée à
+/// la variance des pixels. None si la région n'a pas assez de texture.
+pub fn region_focus(px: &[f32], w: usize, x0: usize, y0: usize, rw: usize, rh: usize) -> Option<f64> {
+    if rw < 4 || rh < 4 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(rw * rh);
+    let (mut s, mut s2) = (0f64, 0f64);
+    for y in y0..y0 + rh {
+        for x in x0..x0 + rw {
+            let v = px[y * w + x];
+            buf.push(v);
+            s += v as f64;
+            s2 += (v as f64) * (v as f64);
+        }
+    }
+    let n = (rw * rh) as f64;
+    let var = s2 / n - (s / n) * (s / n);
+    if var < (TEXTURE_STD * TEXTURE_STD) as f64 {
+        return None;
+    }
+    Some(lap_var(&buf, rw, rh) / var)
+}
+
+/// Image réduite de moitié (moyenne de 2 × 2), en f32.
+pub fn half_res(luma: &[u8], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let (hw, hh) = (w / 2, h / 2);
+    let mut out = Vec::with_capacity(hw * hh);
+    for y in 0..hh {
+        for x in 0..hw {
+            let i = 2 * y * w + 2 * x;
+            out.push((luma[i] as f32 + luma[i + 1] as f32 + luma[i + w] as f32 + luma[i + w + 1] as f32) / 4.0);
+        }
+    }
+    (out, hw, hh)
+}
+
+/// Grille de netteté d'une image (cases ligne par ligne) et netteté de sa meilleure zone.
+pub fn grid(px: &[f32], w: usize, h: usize) -> ([f32; GRID_W * GRID_H], Option<f64>) {
+    let (tw, th) = (w / GRID_W, h / GRID_H);
+    let mut tiles = [f32::NAN; GRID_W * GRID_H];
+    for ty in 0..GRID_H {
+        for tx in 0..GRID_W {
+            if let Some(v) = region_focus(px, w, tx * tw, ty * th, tw, th) {
+                tiles[ty * GRID_W + tx] = v as f32;
+            }
+        }
+    }
+    (tiles, best_zone(&tiles))
+}
+
+/// Meilleure zone : moyenne la plus haute d'un bloc de 2 × 2 cases dont au moins 3 sont
+/// texturées. None si l'image a moins de MIN_TEXTURED cases texturées.
+pub fn best_zone(tiles: &[f32; GRID_W * GRID_H]) -> Option<f64> {
+    if tiles.iter().filter(|v| !v.is_nan()).count() < MIN_TEXTURED {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for ty in 0..GRID_H - 1 {
+        for tx in 0..GRID_W - 1 {
+            let v: Vec<f64> = [(tx, ty), (tx + 1, ty), (tx, ty + 1), (tx + 1, ty + 1)]
+                .iter()
+                .map(|&(x, y)| tiles[y * GRID_W + x])
+                .filter(|v| !v.is_nan())
+                .map(|v| v as f64)
+                .collect();
+            if v.len() >= 3 {
+                let m = v.iter().sum::<f64>() / v.len() as f64;
+                best = Some(best.map_or(m, |b: f64| b.max(m)));
+            }
+        }
+    }
+    best
+}
+
+/// Réglages des alertes de mise au point.
+pub struct FocusRules {
+    /// Part de la netteté des meilleures images du plan sous laquelle une image est molle.
+    pub drop: f64,
+    /// Durée minimale d'une perte de netteté, en secondes.
+    pub min_s: f64,
+    /// Netteté de la meilleure zone sous laquelle un plan entier est mou (0 : jamais).
+    pub global_min: f64,
+}
+
 #[derive(Default)]
 pub struct SharpnessAnalyzer {
     pub samples: Vec<Sample>,
@@ -74,16 +181,18 @@ impl SharpnessAnalyzer {
 
     pub fn push(&mut self, frame: i64, luma: &[u8], w: usize, h: usize) {
         let (lap, lap_half, y) = measure(luma, w, h);
-        self.samples.push(Sample { frame, lap, lap_half, luma: y });
+        let (px, hw, hh) = half_res(luma, w, h);
+        let (tiles, focus) = grid(&px, hw, hh);
+        self.samples.push(Sample { frame, lap, lap_half, luma: y, focus, tiles });
     }
 
-    /// Netteté médiane du fichier (images éclairées), pour comparer les prises.
+    /// Netteté médiane de la meilleure zone (images éclairées et jugeables), pour comparer les prises.
     pub fn score(&self) -> Option<f64> {
-        let mut v: Vec<f64> = self.samples.iter().filter(|s| s.luma > 25.0).map(|s| s.lap).collect();
+        let mut v: Vec<f64> = self.samples.iter().filter(|s| s.luma > 25.0).filter_map(|s| s.focus).collect();
         if v.len() < 5 {
             return None;
         }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.sort_by(|a, b| a.total_cmp(b));
         Some(v[v.len() / 2])
     }
 
@@ -93,50 +202,62 @@ impl SharpnessAnalyzer {
         if v.len() < 5 {
             return None;
         }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.sort_by(|a, b| a.total_cmp(b));
         Some(v[v.len() / 2])
     }
 
-    /// Chutes de netteté durables dans un plan (au moins 1 s sous 45 % des meilleures images du plan).
-    /// `drop` : part de la netteté des meilleures images du plan sous laquelle une image est molle (0,45).
-    pub fn focus_drops(&self, shots: &[(i64, i64)], ctx: &TcCtx, drop: f64) -> Vec<Event> {
+    /// Images jugeables d'un plan, sans les passages nettement plus sombres (fondus).
+    fn usable(&self, a: i64, b: i64) -> Vec<(i64, f64)> {
+        let all: Vec<&Sample> = self.samples.iter().filter(|s| s.frame >= a && s.frame <= b && s.luma > 25.0).collect();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let mut lum: Vec<f64> = all.iter().map(|s| s.luma).collect();
+        lum.sort_by(|x, y| x.total_cmp(y));
+        let lum_med = lum[lum.len() / 2];
+        all.into_iter().filter(|s| s.luma >= 0.75 * lum_med).filter_map(|s| s.focus.map(|f| (s.frame, f))).collect()
+    }
+
+    /// Pertes de mise au point durables dans un plan, et plans mous d'un bout à l'autre.
+    pub fn focus_events(&self, shots: &[(i64, i64)], ctx: &TcCtx, rules: &FocusRules) -> Vec<Event> {
         let mut ev = Vec::new();
-        let min_len = ctx.rate.round() as i64;
+        let min_len = (rules.min_s * ctx.rate).round().max(1.0) as i64;
         for &(a, b) in shots {
-            if b - a + 1 < 2 * min_len {
+            let len = b - a + 1;
+            if len < min_len {
                 continue;
             }
-            let all: Vec<&Sample> = self.samples.iter().filter(|s| s.frame >= a && s.frame <= b && s.luma > 25.0).collect();
-            if all.len() < 8 {
+            let ss = self.usable(a, b);
+            // Il faut que la plupart des images soient jugeables (texture suffisante).
+            let wanted = (len / SAMPLE_EVERY).max(1) as usize;
+            if ss.len() < 8 || ss.len() * 10 < wanted * 6 {
                 continue;
             }
-            // Les fondus font chuter la netteté avec la lumière : on écarte les images nettement
-            // plus sombres que le plan.
-            let mut lum: Vec<f64> = all.iter().map(|s| s.luma).collect();
-            lum.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            let lum_med = lum[lum.len() / 2];
-            let ss: Vec<&Sample> = all.into_iter().filter(|s| s.luma >= 0.75 * lum_med).collect();
-            if ss.len() < 8 {
-                continue;
-            }
-            let mut v: Vec<f64> = ss.iter().map(|s| s.lap).collect();
-            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let mut v: Vec<f64> = ss.iter().map(|s| s.1).collect();
+            v.sort_by(|x, y| x.total_cmp(y));
             let reference = v[(v.len() * 9 / 10).min(v.len() - 1)];
-            if reference < 5.0 {
+            let median = v[v.len() / 2];
+            // Plan mou d'un bout à l'autre : même ses meilleures images n'ont aucune zone nette.
+            if rules.global_min > 0.0 && reference < rules.global_min {
+                ev.push(
+                    ctx.event("sharpness", Severity::Warning, a, b, "Soft focus over the whole shot", format!("no sharp area in the shot (best area {reference:.3}, median {median:.3}, threshold {:.3})", rules.global_min))
+                        .experimental(),
+                );
                 continue;
             }
-            let low: Vec<i64> = ss.iter().filter(|s| s.lap < drop * reference).map(|s| s.frame).collect();
+            let low: Vec<i64> = ss.iter().filter(|s| s.1 < rules.drop * reference).map(|s| s.0).collect();
             for (x, y) in runs(&low, SAMPLE_EVERY) {
                 if y - x + 1 >= min_len {
-                    let worst = ss.iter().filter(|s| s.frame >= x && s.frame <= y).map(|s| s.lap).fold(f64::MAX, f64::min);
+                    let worst = ss.iter().filter(|s| s.0 >= x && s.0 <= y).map(|s| s.1).fold(f64::MAX, f64::min);
+                    let share = (y - x + 1) as f64 / len as f64 * 100.0;
                     ev.push(
                         ctx.event(
                             "sharpness",
                             Severity::Warning,
                             x,
                             y,
-                            "Loss of sharpness within the shot",
-                            format!("sharpness down to {:.0} % of the shot's best frames (focus pull or soft focus?)", worst / reference * 100.0),
+                            "Loss of focus within the shot",
+                            format!("no area sharper than {:.0} % of the shot's best frames, for {:.1} s ({share:.0} % of the shot)", worst / reference * 100.0, (y - x + 1) as f64 / ctx.rate),
                         )
                         .experimental(),
                     );
@@ -144,6 +265,27 @@ impl SharpnessAnalyzer {
             }
         }
         ev
+    }
+
+    /// Mesures pour réglage (`--dump-sharpness`) : une ligne CSV par image mesurée.
+    pub fn dump_csv(&self, ctx: &TcCtx) -> String {
+        let mut out = String::from("frame,tc,luma,focus");
+        for i in 0..GRID_W * GRID_H {
+            out.push_str(&format!(",t{}_{}", i / GRID_W, i % GRID_W));
+        }
+        out.push('\n');
+        for s in &self.samples {
+            out.push_str(&format!("{},{},{:.1},{}", s.frame, ctx.tc(s.frame), s.luma, s.focus.map(|f| format!("{f:.4}")).unwrap_or_default()));
+            for t in s.tiles {
+                if t.is_nan() {
+                    out.push(',');
+                } else {
+                    out.push_str(&format!(",{t:.4}"));
+                }
+            }
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -172,6 +314,49 @@ mod tests {
             }
         }
         out
+    }
+
+    fn as_f32(v: &[u8]) -> Vec<f32> {
+        v.iter().map(|&x| x as f32).collect()
+    }
+
+    #[test]
+    fn la_meilleure_zone_ignore_le_fond_flou() {
+        // Image floue partout sauf un quart net : la meilleure zone est nette.
+        let (w, h) = (480, 360);
+        // Damier de cases de 7 px (des bords francs), net ou flouté.
+        let checker: Vec<u8> = (0..w * h).map(|i| if ((i % w) / 7 + (i / w) / 7) % 2 == 0 { 60 } else { 190 }).collect();
+        let blur = |src: &[u8], r: usize| -> Vec<u8> {
+            let mut out = src.to_vec();
+            for y in r..h - r {
+                for x in r..w - r {
+                    let mut s = 0u32;
+                    for dy in 0..=2 * r {
+                        for dx in 0..=2 * r {
+                            s += src[(y + dy - r) * w + x + dx - r] as u32;
+                        }
+                    }
+                    out[y * w + x] = (s / ((2 * r + 1) * (2 * r + 1)) as u32) as u8;
+                }
+            }
+            out
+        };
+        let sharp = checker.clone();
+        let soft = blur(&checker, 3);
+        let mixed: Vec<u8> = (0..w * h).map(|i| if (i % w) < w / 4 && (i / w) < h / 3 { sharp[i] } else { soft[i] }).collect();
+        let (_, f_sharp) = grid(&as_f32(&sharp), w, h);
+        let (_, f_soft) = grid(&as_f32(&soft), w, h);
+        let (_, f_mixed) = grid(&as_f32(&mixed), w, h);
+        let (f_sharp, f_soft, f_mixed) = (f_sharp.unwrap(), f_soft.unwrap(), f_mixed.unwrap());
+        assert!(f_soft < f_sharp * 0.35, "{f_soft} {f_sharp}");
+        assert!(f_mixed > f_sharp * 0.8, "{f_mixed} {f_sharp}");
+    }
+
+    #[test]
+    fn image_sans_texture_non_jugee() {
+        let (w, h) = (480, 360);
+        let flat = vec![100f32; w * h];
+        assert_eq!(grid(&flat, w, h).1, None);
     }
 
     #[test]

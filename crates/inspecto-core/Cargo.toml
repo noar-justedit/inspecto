@@ -12,3 +12,6 @@ anyhow.workspace = true
 genpdf = { version = "0.2", features = ["images"] }
 # Déjà tiré par genpdf (même version) : réduit les vignettes avant de les mettre dans le PDF.
 image = { version = "0.23", default-features = false, features = ["jpeg"] }
+# Détection de visages (port Rust de SeetaFace, BSD-2-Clause), sans rayon ; modèle embarqué
+# depuis assets/models (1,2 Mo).
+rustface = { version = "0.1.7", default-features = false }

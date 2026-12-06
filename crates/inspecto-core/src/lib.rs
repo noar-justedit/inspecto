@@ -18,6 +18,7 @@ pub mod spec;
 pub mod probe;
 pub mod profile;
 pub mod report;
+pub mod faces;
 pub mod sharpness;
 pub mod stats;
 pub mod stream;

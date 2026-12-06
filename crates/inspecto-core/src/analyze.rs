@@ -1,7 +1,7 @@
 //! Orchestration : lance les passes d'un fichier en parallèle, rassemble les événements,
 //! puis applique les contrôles qui portent sur un lot de fichiers (timecode, prises).
 
-use crate::control::Control;
+use crate::control::{Control, Meter};
 use crate::audio::{self, ChannelSummary, Loudness, Waveform};
 use crate::borders::BorderAnalyzer;
 use crate::compare::{self, CompareSummary};
@@ -9,7 +9,8 @@ use crate::event::{Event, Severity, TcCtx};
 use crate::frames::{self, AreaScaler};
 use crate::probe::{self, MediaInfo};
 use crate::profile::{check_of, Profile, ProfileKind};
-use crate::sharpness::SharpnessAnalyzer;
+use crate::sharpness::{self, SharpnessAnalyzer};
+use crate::faces;
 use crate::stats::{self, StatsSummary};
 use crate::stream::{self, StreamInfo};
 use crate::temporal::{self, TemporalAnalyzer};
@@ -40,20 +41,31 @@ pub struct FileReport {
     pub decoded_frames: u64,
     pub decode_errors: Vec<String>,
     pub shots: usize,
+    /// Plans détectés : (première image, dernière image), relatifs au début du fichier.
+    #[serde(default)]
+    pub shot_list: Vec<(i64, i64)>,
+    /// Zone d'analyse choisie par l'utilisateur (générique exclu, par exemple) : les défauts
+    /// entièrement hors zone ne comptent pas. Aucune = tout le fichier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<AnalysisRange>,
     pub events: Vec<Event>,
     pub stats: Option<StatsSummary>,
     pub audio: Vec<ChannelSummary>,
     pub loudness: Vec<Loudness>,
     pub stream: Option<StreamInfo>,
     pub sharpness: Option<f64>,
+    /// Mesures de netteté image par image (CSV), seulement si `sharpness::DUMP` est demandé.
+    #[serde(skip)]
+    pub sharpness_dump: Option<String>,
     pub detail_ratio: Option<f64>,
     pub compare: Option<CompareSummary>,
     pub seconds: f64,
     /// Résultat de la comparaison à la spec de livraison, si le profil en a une.
     pub spec: Option<SpecResult>,
-    /// Formes d'onde par piste, pour la timeline (pas dans le JSON).
+    /// Formes d'onde par piste, pour la timeline (pas dans le JSON). Partagées (`Arc`) : l'interface
+    /// copie le rapport à chaque image affichée, pas les crêtes de chaque canal.
     #[serde(skip)]
-    pub waveforms: Vec<Waveform>,
+    pub waveforms: std::sync::Arc<Vec<Waveform>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -81,23 +93,67 @@ impl FileReport {
             decoded_frames: 0,
             decode_errors: Vec::new(),
             shots: 0,
+            shot_list: Vec::new(),
+            range: None,
             events: Vec::new(),
             stats: None,
             audio: Vec::new(),
             loudness: Vec::new(),
             stream: None,
             sharpness: None,
+            sharpness_dump: None,
             detail_ratio: None,
             compare: None,
             seconds: 0.0,
             spec: None,
-            waveforms: Vec::new(),
+            waveforms: Default::default(),
         }
     }
 
-    /// Nombre d'événements non ignorés de cette sévérité.
+    /// Nombre d'événements non ignorés, dans la zone d'analyse, de cette sévérité.
     pub fn count(&self, s: Severity) -> usize {
-        self.events.iter().filter(|e| e.severity == s && !e.ignored).count()
+        self.events.iter().filter(|e| e.severity == s && !e.ignored && self.in_range(e)).count()
+    }
+
+    /// Vrai si l'événement touche la zone d'analyse (un événement sur tout le fichier y est
+    /// toujours).
+    pub fn in_range(&self, e: &Event) -> bool {
+        match &self.range {
+            Some(r) if e.start_frame >= 0 => e.end_frame >= r.start && e.start_frame <= r.end,
+            _ => true,
+        }
+    }
+
+    /// Change la zone d'analyse et recalcule le verdict.
+    /// Une zone qui ne tient plus dans le fichier (fichier remplacé par une version plus courte)
+    /// est abandonnée : tout le fichier compte.
+    pub fn set_range(&mut self, range: Option<AnalysisRange>) {
+        let last = self.decoded_frames as i64 - 1;
+        self.range = range.filter(|z| z.start <= z.end && (self.decoded_frames == 0 || z.end <= last));
+        self.refresh_verdict();
+    }
+
+    /// Copie pour un rapport : seulement les défauts de la zone d'analyse. Ils gardent leur numéro
+    /// (celui de l'écran) : le « #12 » noté dans l'appli est le #12 du rapport.
+    pub fn for_report(&self) -> FileReport {
+        let mut r = self.clone();
+        let keep: Vec<bool> = r.events.iter().map(|e| self.in_range(e)).collect();
+        let mut k = keep.iter();
+        r.events.retain(|_| *k.next().unwrap());
+        // Un défaut groupé qui touche la zone garde seulement ses occurrences dans la zone.
+        if let Some(z) = &self.range {
+            for e in &mut r.events {
+                e.occurrences.retain(|(a, b)| *b >= z.start && *a <= z.end);
+            }
+        }
+        r
+    }
+
+    fn refresh_verdict(&mut self) {
+        if self.verdict != Verdict::Failed {
+            let live: Vec<Event> = self.events.iter().filter(|e| self.in_range(e)).cloned().collect();
+            self.verdict = verdict(&live);
+        }
     }
 
     /// Numérote les événements 1, 2, 3… dans l'ordre de la liste.
@@ -113,10 +169,17 @@ impl FileReport {
         for e in self.events.iter_mut() {
             e.ignored = keys.contains(&e.key());
         }
-        if self.verdict != Verdict::Failed {
-            self.verdict = verdict(&self.events);
-        }
+        self.refresh_verdict();
     }
+}
+
+/// Zone d'analyse : images (relatives au début du fichier) et TC affichés.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisRange {
+    pub start: i64,
+    pub end: i64,
+    pub tc_in: String,
+    pub tc_out: String,
 }
 
 fn file_name(p: &Path) -> String {
@@ -195,7 +258,7 @@ fn run(
     let container = info.container.as_str();
     let mut events: Vec<Event> = Vec::new();
 
-    const LUMA: &[&str] = &["decode", "temporal", "single", "dropped", "borders", "sharpness", "upscale"];
+    const LUMA: &[&str] = &["decode", "temporal", "single", "dropped", "borders", "sharpness", "faces", "upscale"];
     const STATS: &[&str] = &["legal", "levels", "saturation", "gamut", "bw", "log", "vrep", "interlace", "letterbox"];
     const AUDIO: &[&str] = &["audio_levels", "silence", "dropouts", "tone"];
     const PROGRAM: &[&str] = &["phase", "loudness", "true_peak"];
@@ -215,9 +278,63 @@ fn run(
     let stream_out = Mutex::new(None);
     let compare_out = Mutex::new(None);
 
+    // Avancement : une jauge par passe ; la barre suit la plus en retard. La durée vient du
+    // conteneur, sinon du nombre d'images annoncé.
+    let duration = if info.duration_s > 0.0 { info.duration_s } else { expected as f64 / rate };
+    let need_audio = !info.audio.is_empty() && (any(AUDIO) || any(PROGRAM));
+    let luma_m = Meter::new(expected.max(1) as f64);
+    let stats_m = Meter::new(duration);
+    let stream_m = Meter::new(duration);
+    let audio_m: Vec<Meter> = if need_audio { info.audio.iter().map(|_| Meter::new(duration)).collect() } else { Vec::new() };
+    let program_m: Vec<[Meter; 2]> = if need_audio && any(PROGRAM) { programs.iter().map(|_| [Meter::new(duration), Meter::new(duration)]).collect() } else { Vec::new() };
+    for (g, m) in programs.iter().zip(&program_m) {
+        // Une mesure qui ne tournera pas compte comme faite.
+        if !(p.on("phase") && g.channels == 2) {
+            m[0].done();
+        }
+        if !(p.on("loudness") || p.on("true_peak")) {
+            m[1].done();
+        }
+    }
+    let overall = || -> f32 {
+        let mut parts: Vec<f32> = Vec::new();
+        if video.is_some() && need_luma {
+            parts.push(luma_m.fraction());
+        }
+        if video.is_some() && need_stats && duration > 0.0 {
+            parts.push(stats_m.fraction());
+        }
+        if video.is_some() && need_stream && duration > 0.0 {
+            parts.push(stream_m.fraction());
+        }
+        let audio: Vec<f32> = audio_m.iter().chain(program_m.iter().flatten()).map(|m| m.fraction()).collect();
+        if !audio.is_empty() && duration > 0.0 {
+            parts.push(audio.iter().sum::<f32>() / audio.len() as f32);
+        }
+        parts.into_iter().fold(1.0f32, f32::min)
+    };
+
+    // Visages : une image par seconde, réduite, passée à un fil à part (le détecteur est lent).
+    let faces_on = video.is_some() && p.on("faces");
+    let face_every = rate.round().max(1.0) as i64;
+    let (face_tx, face_rx) = std::sync::mpsc::sync_channel::<(i64, Vec<u8>, usize, usize)>(4);
+    let face_out: Mutex<Option<Vec<faces::FaceSample>>> = Mutex::new(None);
+
     std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        if faces_on {
+            let (rx, out) = (face_rx, &face_out);
+            hs.push(s.spawn(move || {
+                let mut fa = faces::FaceAnalyzer::new();
+                while let Ok((f, img, w, h)) = rx.recv() {
+                    fa.push(f, &img, w, h);
+                }
+                *out.lock().unwrap() = Some(fa.samples);
+            }));
+        }
+        let face_tx = faces_on.then_some(face_tx);
         if let (Some(v), true) = (&video, need_luma) {
-            s.spawn(|| {
+            hs.push(s.spawn(|| {
                 let (w, h) = (v.width as usize, v.height as usize);
                 let st = temporal::Settings::for_profile(&v.codec, p);
                 let scaler = AreaScaler::new(w, h, temporal::SMALL_W, temporal::SMALL_H);
@@ -226,59 +343,83 @@ fn run(
                 let mut sa = SharpnessAnalyzer::default();
                 let mut small = Vec::new();
                 let (b_on, s_on) = (p.on("borders"), p.on("sharpness") || p.on("upscale"));
+                let face_tx = face_tx;
+                let fk = faces::FaceAnalyzer::factor(w);
                 let r = frames::for_each_gray_frame(tools, path, container, v, ctl, |n, luma| {
                     let f = n as i64;
                     scaler.scale(luma, &mut small);
-                    ta.push(&small);
+                    ta.push_frame(&small, temporal::frame_hash(luma));
                     if b_on && BorderAnalyzer::wants(f) {
                         ba.push(f, luma, w, h);
                     }
                     if s_on && SharpnessAnalyzer::wants(f) {
                         sa.push(f, luma, w, h);
                     }
+                    if let Some(tx) = &face_tx {
+                        if f % face_every == 0 {
+                            let (img, fw, fh) = faces::FaceAnalyzer::reduce(luma, w, h, fk);
+                            let _ = tx.send((f, img, fw, fh));
+                        }
+                    }
                     if n % 25 == 0 {
-                        progress((n as f32 / expected as f32).min(1.0));
+                        luma_m.at(n as f64);
                     }
                 });
+                luma_m.done();
                 *luma_out.lock().unwrap() = Some((r, ta, ba, sa, st));
-            });
+            }));
         }
         if let (Some(v), true) = (&video, need_stats) {
-            s.spawn(|| {
-                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, ctl));
-            });
+            hs.push(s.spawn(|| {
+                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, ctl, &stats_m));
+                stats_m.done();
+            }));
         }
-        if !info.audio.is_empty() && (any(AUDIO) || any(PROGRAM)) {
-            s.spawn(|| {
+        if need_audio {
+            hs.push(s.spawn(|| {
                 // Le découpage par fenêtres sert aussi aux formes d'onde : il tourne dès qu'un
                 // contrôle audio est coché.
                 for (i, a) in info.audio.iter().enumerate() {
                     if ctl.stop_point() {
                         return;
                     }
-                    let r = audio::analyze_stream(tools, path, container, a, i, p, &ctx, ctl);
+                    let r = audio::analyze_stream(tools, path, container, a, i, p, &ctx, ctl, &audio_m[i]);
+                    audio_m[i].done();
                     audio_out.lock().unwrap().push((i, r));
                 }
                 if any(PROGRAM) {
-                    for g in &programs {
+                    for (g, m) in programs.iter().zip(&program_m) {
                         if ctl.stop_point() {
                             return;
                         }
-                        let r = audio::analyze_program(tools, path, container, g, info.duration_s, p, &ctx, ctl);
+                        // Échantillons corrompus vus par la passe par flux : à neutraliser avant
+                        // loudness et true peak.
+                        let corrupted = audio_out.lock().unwrap().iter().any(|(i, r)| {
+                            (*i == g.first || Some(*i) == g.second) && r.as_ref().is_ok_and(|r| r.channels.iter().any(|c| c.corrupted_samples > 0))
+                        });
+                        let g = &audio::Program { scrub: corrupted, ..g.clone() };
+                        let r = audio::analyze_program(tools, path, container, g, info.duration_s, p, &ctx, ctl, [&m[0], &m[1]]);
+                        m[0].done();
+                        m[1].done();
                         program_out.lock().unwrap().push((g.clone(), r));
                     }
                 }
-            });
+            }));
         }
         if let (Some(v), true) = (&video, need_stream) {
-            s.spawn(|| {
-                *stream_out.lock().unwrap() = Some(stream::analyze(tools, path, v, ctl));
-            });
+            hs.push(s.spawn(|| {
+                *stream_out.lock().unwrap() = Some(stream::analyze(tools, path, v, ctl, &stream_m));
+                stream_m.done();
+            }));
         }
         if let (Some(v), true, Some(rf)) = (&video, p.on("compare"), reference) {
-            s.spawn(|| {
+            hs.push(s.spawn(|| {
                 *compare_out.lock().unwrap() = Some(compare::compare(tools, path, rf, v.width, v.height, p.v("compare.psnr"), &ctx, ctl));
-            });
+            }));
+        }
+        while hs.iter().any(|h: &std::thread::ScopedJoinHandle<()>| !h.is_finished()) {
+            progress(overall());
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     });
     if ctl.cancelled() {
@@ -327,6 +468,7 @@ fn run(
             }
             let tr = temporal::analyze(&ta, &st, rate, base, start);
             report.shots = tr.shot_count;
+            report.shot_list = tr.shots.clone();
             for e in tr.events {
                 // Un segment sombre est normal sur des rushes (plan de nuit) : seulement en Master.
                 if e.check == "temporal.dark_segment" && p.kind == ProfileKind::Rushes {
@@ -341,8 +483,15 @@ fn run(
             }
             report.sharpness = sa.score();
             report.detail_ratio = sa.detail_ratio();
+            if sharpness::DUMP.load(std::sync::atomic::Ordering::Relaxed) {
+                report.sharpness_dump = Some(sa.dump_csv(&ctx));
+            }
             if p.on("sharpness") {
-                events.extend(sa.focus_drops(&tr.shots, &ctx, p.v("sharpness.drop") / 100.0));
+                let rules = sharpness::FocusRules { drop: p.v("sharpness.drop") / 100.0, min_s: p.v("sharpness.min_s"), global_min: p.v("sharpness.global_min") };
+                events.extend(sa.focus_events(&tr.shots, &ctx, &rules));
+            }
+            if let Some(samples) = face_out.lock().unwrap().take() {
+                events.extend(faces::events(&samples, &tr.shots, &ctx, face_every, p.v("faces.ratio") / 100.0, p.v("faces.min_s")));
             }
             if p.on("upscale") {
                 // Rapport « détail fin / détail moyen » ; mesuré : proxies d'origine 0,37 à 0,45 (dont
@@ -377,7 +526,7 @@ fn run(
         match r {
             Ok(r) => {
                 events.extend(r.events);
-                report.waveforms.push(r.waveform);
+                std::sync::Arc::make_mut(&mut report.waveforms).push(r.waveform);
                 report.audio.extend(r.channels);
             }
             Err(e) => events.push(not_run(&format!("Audio analysis of track {}", i + 1), &e)),
@@ -388,7 +537,7 @@ fn run(
             Ok(r) => {
                 events.extend(r.events);
                 report.loudness.extend(r.loudness);
-                for w in report.waveforms.iter_mut().filter(|w| w.track as usize == g.first + 1 || g.second.is_some_and(|b| w.track as usize == b + 1)) {
+                for w in std::sync::Arc::make_mut(&mut report.waveforms).iter_mut().filter(|w| w.track as usize == g.first + 1 || g.second.is_some_and(|b| w.track as usize == b + 1)) {
                     w.true_peaks = r.true_peaks.clone();
                 }
             }

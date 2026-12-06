@@ -241,6 +241,26 @@ fn variation_de_letterbox() {
     assert!(!run(&t, &ok, &master()).events.iter().any(|e| e.check == "letterbox"));
 }
 
+/// Zone non noire image par image en 1080p, après une amorce noire : les barres sont lues sur la
+/// bonne image, et un bord sombre (Y=28) n'est pas pris pour une barre.
+#[test]
+fn zone_active_apres_amorce_noire() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let vf = "testsrc2=s=1920x1080:r=25:d=1,drawbox=x=0:y=0:w=iw:h=100:color=0x1c1c1c:t=fill,drawbox=x=0:y=960:w=iw:h=120:color=black:t=fill,format=yuv420p,lutyuv=y='if(between(val,26,30),28,val)',fade=in:st=0:d=0.4:color=black";
+    let f = make(&t, &dir, "am.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1", "-color_range", "tv"]);
+    let m = inspecto_core::probe::probe(&t, &f).unwrap();
+    let st = inspecto_core::stats::measure(&t, &f, &m.container, &m.video[0], &Control::new(), &inspecto_core::control::Meter::new(1.0)).unwrap();
+    assert_eq!(st.len(), 25);
+    assert!(st[0].crop.is_none(), "{:?}", st[0].crop);
+    // Fin du fondu : barre du bas de 120 px, le bord sombre du haut compte comme image.
+    let (_, _, y1, y2) = st[24].crop.expect("zone active");
+    assert!(y1 <= 2 && (956..=962).contains(&y2), "{y1} {y2}");
+    // Toutes les images non noires ont la même zone (pas de décalage).
+    let lit: Vec<_> = st.iter().filter_map(|f| f.crop).collect();
+    assert!(lit.iter().all(|c| c.3 == y2), "{lit:?}");
+}
+
 /// Une piste audio illisible n'est pas une « piste muette », et un fichier sans son le dit.
 #[test]
 fn passes_en_echec_visibles() {
@@ -272,4 +292,46 @@ fn arret_rapide() {
     let r = analyze_file(&t, &f, &p, None, &|_| {}, &ctl);
     assert!(t0.elapsed() < std::time::Duration::from_secs(5), "arrêt en {:?}", t0.elapsed());
     assert_eq!(r.error.as_deref(), Some("cancelled"));
+}
+
+/// La barre de progression suit la passe la plus lente : elle monte, n'atteint 100 % qu'à la fin,
+/// et ne reste pas bloquée près de 100 % pendant que les mesures tournent encore.
+#[test]
+fn progression_suit_la_passe_la_plus_lente() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("prog").unwrap();
+    let f = make(&t, &dir, "p.mov", &["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=8", "-f", "lavfi", "-i", "sine=r=48000:d=8", "-c:v", "prores_ks", "-c:a", "pcm_s16le"]);
+    let seen = std::sync::Mutex::new(Vec::new());
+    let r = analyze_file(&t, &f, &master(), None, &|p| seen.lock().unwrap().push(p), &Control::new());
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let v = seen.into_inner().unwrap();
+    assert_eq!(v.last().copied(), Some(1.0));
+    assert!(v.windows(2).all(|w| w[1] + 1e-6 >= w[0]), "{v:?}");
+    // Pas plus d'un tiers des relevés à 99 % ou plus avant la fin.
+    let high = v[..v.len() - 1].iter().filter(|p| **p >= 0.99).count();
+    assert!(high * 3 <= v.len(), "{v:?}");
+}
+
+/// Échantillons aberrants au début du son (vu sur un rush de téléphone) : un défaut à part, et ni
+/// la crête, ni le clipping, ni la loudness ne les comptent.
+#[test]
+fn echantillons_corrompus() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("corrupt").unwrap();
+    let mut raw = Vec::new();
+    for i in 0..48000 * 4 {
+        let x = if i < 4800 { if i % 2 == 0 { 90000.0f32 } else { -90000.0 } } else { 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() };
+        raw.extend_from_slice(&x.to_le_bytes());
+    }
+    let rawp = dir.0.join("a.raw");
+    std::fs::write(&rawp, raw).unwrap();
+    let f = make(&t, &dir, "c.mov", &["-f", "f32le", "-ar", "48000", "-ac", "1", "-i", rawp.to_str().unwrap(), "-c:a", "pcm_f32le"]);
+    let r = run(&t, &f, &master());
+    assert!(has(&r, "corrupted audio samples"), "{:?}", labels(&r));
+    assert!(!has(&r, "clipping"), "{:?}", labels(&r));
+    let c = &r.audio[0];
+    assert_eq!(c.corrupted_samples, 4800);
+    assert!(c.peak_dbfs < -10.0 && c.peak_dbfs > -11.0, "crête {}", c.peak_dbfs);
+    let l = &r.loudness[0];
+    assert!(l.true_peak_dbtp < -9.0, "true peak {}", l.true_peak_dbtp);
 }

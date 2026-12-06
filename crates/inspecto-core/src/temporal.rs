@@ -108,14 +108,42 @@ pub struct TemporalAnalyzer {
     diffs: Vec<Diff>,
     luma: Vec<f64>,
     pixel_delta: i32,
+    /// Empreinte de chaque image entière (pleine résolution) ; `exact[k]` : l'image k+1 est
+    /// identique, au pixel près, à l'image k.
+    last_hash: Option<u64>,
+    exact: Vec<bool>,
+}
+
+/// Empreinte rapide d'une image (égalité exacte, pas cryptographique).
+pub fn frame_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ data.len() as u64;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let x = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    h
 }
 
 impl TemporalAnalyzer {
     pub fn new(settings: &Settings) -> Self {
-        TemporalAnalyzer { prev: None, prev2: None, skip: Vec::new(), std: Vec::new(), diffs: Vec::new(), luma: Vec::new(), pixel_delta: settings.pixel_diff_delta }
+        TemporalAnalyzer { prev: None, prev2: None, skip: Vec::new(), std: Vec::new(), diffs: Vec::new(), luma: Vec::new(), pixel_delta: settings.pixel_diff_delta, last_hash: None, exact: Vec::new() }
     }
 
+    /// Ajoute une image réduite ; l'empreinte exacte est celle de l'image réduite (tests).
     pub fn push(&mut self, small: &[u8]) {
+        self.push_frame(small, frame_hash(small));
+    }
+
+    /// Ajoute une image : sa version réduite et l'empreinte de l'image entière.
+    pub fn push_frame(&mut self, small: &[u8], full_hash: u64) {
+        if let Some(h) = self.last_hash {
+            self.exact.push(h == full_hash);
+        }
+        self.last_hash = Some(full_hash);
         let n = small.len() as f64;
         let mean = small.iter().map(|&v| v as f64).sum::<f64>() / n;
         let var = small.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
@@ -148,7 +176,7 @@ impl TemporalAnalyzer {
         if f < 1 {
             return None;
         }
-        // skip[k] est calculé à l'arrivée de l'image k+2 : il concerne l'image du milieu k+1.
+        // skip[f] concerne l'image f (écart entre ses deux voisines), connu à l'arrivée de f+1.
         self.skip.get(f as usize).copied().filter(|_| f as usize + 1 < self.luma.len())
     }
 
@@ -166,6 +194,21 @@ impl TemporalAnalyzer {
     fn local_median(&self, f: i64, half: i64) -> f64 {
         let v: Vec<f64> = ((f - half).max(1)..=(f + half)).filter(|&k| k != f).filter_map(|k| self.mad(k)).collect();
         median(&v)
+    }
+
+    /// Troisième quartile des écarts autour de l'image f (sans elle).
+    fn local_upper_quartile(&self, f: i64, half: i64) -> f64 {
+        let mut v: Vec<f64> = ((f - half).max(1)..=(f + half)).filter(|&k| k != f).filter_map(|k| self.mad(k)).collect();
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[(v.len() * 3 / 4).min(v.len() - 1)]
+    }
+
+    /// Vrai si l'image `f` est identique, au pixel près, à la précédente.
+    pub fn exact_repeat(&self, f: i64) -> bool {
+        f >= 1 && self.exact.get((f - 1) as usize).copied().unwrap_or(false)
     }
 
     pub fn frame_count(&self) -> i64 {
@@ -201,6 +244,8 @@ struct RepeatRun {
     end: i64,
     total: i64,
     max_mad: f64,
+    /// Toutes les copies sont identiques au pixel près.
+    exact: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -284,18 +329,52 @@ fn median(v: &[f64]) -> f64 {
     }
 }
 
+/// Arrêt sur image : les trois quarts des écarts voisins sont sous cette part du seuil absolu. Le seuil absolu y reste entier, pour qu'une image I au milieu d'un arrêt
+/// ne le coupe pas en deux.
+const LOW_MOTION_FACTOR: f64 = 0.25;
+
+/// Luminance moyenne (0-255, image réduite) au-dessous de laquelle une image insérée est
+/// « presque noire ».
+const NEAR_BLACK_LUMA: f64 = 24.0;
+
+/// Écart type (image réduite) sous lequel une image est uniforme : noir ou couleur unie générés.
+/// Une image de caméra, même sombre, garde du vignettage et du bruit au-dessus.
+const UNIFORM_STD: f64 = 1.0;
+
 fn runs_per_shot(a: &TemporalAnalyzer, st: &Settings, shots: &[Shot]) -> Vec<RepeatRun> {
     // Absolu (script d'origine) ou relatif : une image presque identique à la précédente alors que
     // le reste du plan bouge (grain, léger mouvement) est aussi une répétition.
+    // Une répétition doit aussi être nettement plus proche de sa voisine que les images du passage
+    // entre elles (`relative_repeat_factor` de la médiane locale) : dans un plan sombre, peu
+    // contrasté, qui bouge lentement, le vrai mouvement reste sous le seuil absolu (rush caméra
+    // H.264 10 bits : écarts de 0,056 à 0,24 pour un seuil de 0,12, aucune image répétée).
+    // Le seuil absolu de Manuel s'applique tel quel dès que le passage bouge franchement.
+    // Une copie exacte (image entière identique au pixel près) est toujours une répétition, quels
+    // que soient les réglages : la sensibilité ne joue que sur les images presque identiques.
     let candidate = |f: i64| {
+        if a.exact_repeat(f) {
+            return true;
+        }
         a.diffs
             .get((f - 1) as usize)
             .map(|d| {
+                let lm = a.local_median(f, 12);
+                // Dans un arrêt sur image, presque tous les écarts voisins sont près de 0 : seuil normal
+                // (une image I au milieu d'un arrêt reste dans l'arrêt). Une cadence 2:2 n'a que la
+                // moitié de ses écarts à 0 : elle reste au seuil relatif. Au bord d'un arrêt (six écarts
+                // d'un côté près de 0), seuil réduit : l'arrêt commence à la bonne image.
+                let low = st.threshold * LOW_MOTION_FACTOR;
+                let still = |r: std::ops::RangeInclusive<i64>| r.clone().all(|k| a.mad(k).is_some_and(|m| m < low));
+                let abs_thr = if a.local_upper_quartile(f, 12) < low {
+                    st.threshold
+                } else if still(f + 1..=f + 6) || (f > 6 && still(f - 6..=f - 1)) {
+                    low
+                } else {
+                    st.threshold.min(lm * st.relative_repeat_factor)
+                };
                 d.ratio <= st.max_changed_ratio
-                    && (d.mad <= st.threshold || {
-                        let lm = a.local_median(f, 12);
-                        lm >= st.threshold * 4.0 && d.mad <= lm * st.relative_repeat_factor && d.mad <= st.threshold * 5.0
-                    })
+                    && (d.mad <= abs_thr
+                        || lm >= st.threshold * 4.0 && d.mad <= lm * st.relative_repeat_factor && d.mad <= st.threshold * 5.0)
             })
             .unwrap_or(false)
     };
@@ -316,6 +395,7 @@ fn runs_per_shot(a: &TemporalAnalyzer, st: &Settings, shots: &[Shot]) -> Vec<Rep
                 end: cands[j],
                 total: cands[j] - cands[i] + 2,
                 max_mad: mads.iter().cloned().fold(0.0, f64::max),
+                exact: cands[i..=j].iter().all(|&f| a.exact_repeat(f)),
             });
             i = j + 1;
         }
@@ -324,9 +404,13 @@ fn runs_per_shot(a: &TemporalAnalyzer, st: &Settings, shots: &[Shot]) -> Vec<Rep
 }
 
 fn cadence_pattern(run_len: i64, interval: i64, fps: i64) -> String {
-    if run_len == 2 {
+    if run_len >= 2 && interval == run_len {
+        // Chaque image tenue N fois, sans exception : animation « en 2 » (ou en 3), ou film converti.
+        format!("each image held {run_len} frames (shot on {run_len}s: animation or frame-rate conversion)")
+    } else if run_len == 2 {
         if (interval - fps).abs() <= 1 {
-            "regular cadence around 1 second".into()
+            // Une image répétée par seconde : film tourné à fps-1 images par seconde (24 dans 25).
+            format!("{} fps in {} (one repeated frame per second)", fps - 1, fps)
         } else if (24..=26).contains(&interval) {
             "24 fps in 25 timeline cadence".into()
         } else {
@@ -469,6 +553,39 @@ fn collapse_families(mut groups: Vec<Cadence>) -> Vec<Cadence> {
     out
 }
 
+/// Cadences qui se chevauchent ou se suivent dans un même plan : un seul défaut. On garde la description de
+/// la cadence la plus fournie et toutes les répétitions.
+fn merge_overlapping(mut groups: Vec<Cadence>) -> Vec<Cadence> {
+    groups.sort_by_key(|g| (g.shot, g.start));
+    let mut out: Vec<Cadence> = Vec::new();
+    for g in groups {
+        if let Some(cur) = out.last_mut() {
+            // Même plan, et pas plus de deux intervalles de trou (une répétition manquée).
+            if cur.shot == g.shot && g.start <= cur.end + 2 * cur.interval.max(g.interval) + 2 {
+                if g.runs.len() > cur.runs.len() {
+                    cur.interval = g.interval;
+                    cur.pattern = g.pattern.clone();
+                }
+                cur.runs = union_runs(&cur.runs, &g.runs);
+                let mut lens: Vec<i64> = cur.runs.iter().map(|r| r.total).collect();
+                lens.sort();
+                lens.dedup();
+                if lens.len() > 1 {
+                    cur.pattern = "mixed cadence / possible retime".into();
+                }
+                cur.run_lens = lens;
+                cur.start = cur.start.min(g.start);
+                cur.end = cur.end.max(g.end);
+                cur.max_mad = cur.max_mad.max(g.max_mad);
+                continue;
+            }
+        }
+        out.push(g);
+    }
+    out.sort_by_key(|g| g.start);
+    out
+}
+
 pub struct TemporalResult {
     pub events: Vec<Event>,
     /// Plans détectés : (première image, dernière image).
@@ -553,8 +670,54 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
         });
     }
 
+    // Image presque noire insérée, avec du grain : plus sombre que ses deux voisines, qui se
+    // ressemblent entre elles, et nettement plus différente d'elles que le reste du passage.
+    // Ne demande pas un saut aussi fort que la règle « image noire isolée » (plan voisin sombre).
+    for f in 1..a.frame_count() - 1 {
+        let (Some(min), Some(mout), Some(sk), Some(y), Some(yp), Some(yn)) = (a.mad(f), a.mad(f + 1), a.skip_mad(f), a.luma(f), a.luma(f - 1), a.luma(f + 1)) else { continue };
+        let jump = min.min(mout);
+        if y > NEAR_BLACK_LUMA || yp < y + 6.0 || yn < y + 6.0 || jump < 2.0 || sk > 0.35 * jump || jump < 4.0 * a.local_median(f, 12) {
+            continue;
+        }
+        if events.iter().any(|e: &Event| e.check == "temporal.single_frame" && e.start_frame == f) {
+            continue;
+        }
+        events.push(Event {
+            check: "temporal.single_frame".into(),
+            severity: Severity::Error,
+            start_frame: f,
+            end_frame: f,
+            tc_in: tc(f),
+            tc_out: tc(f),
+            label: "Isolated near-black frame".into(),
+            detail: format!("mean luma {y:.1} between {yp:.1} and {yn:.1}, neighbours differ by {sk:.1}"),
+            experimental: true,
+            track: None,
+            channel: None,
+            thumbnail: None,
+            id: 0,
+            ignored: false,
+            occurrences: Vec::new(),
+        });
+    }
+
+    // Plans très courts (images insérées). Une image isolée déjà signalée n'est pas répétée ici ;
+    // des images unies (rouge, gris…) sont nommées comme telles.
     let raw = build_shots(a, micro_thr, None, 1, st.shot_peak_factor);
-    for s in raw.iter().filter(|s| s.end - s.start + 1 <= st.micro_shot_max_frames) {
+    // Le premier et le dernier plan du fichier ne sont pas des images insérées : le début et la
+    // fin du fichier ne sont pas des coupes.
+    let last = a.luma.len() as i64 - 1;
+    for s in raw.iter().filter(|s| s.end - s.start < st.micro_shot_max_frames && s.start > 0 && s.end < last) {
+        if events.iter().any(|e: &Event| e.check == "temporal.single_frame" && e.start_frame <= s.start && e.end_frame >= s.end) {
+            continue;
+        }
+        let n = s.end - s.start + 1;
+        let flat = (s.start..=s.end).all(|f| a.std.get(f as usize).is_some_and(|sd| *sd < 6.0));
+        let label = match (flat, n) {
+            (true, 1) => "Inserted flat frame (grey, colour)".to_string(),
+            (true, _) => format!("{n} inserted flat frames (grey, colour)"),
+            (false, _) => "Very short shot (inserted frame?)".to_string(),
+        };
         events.push(Event {
             check: "temporal.micro_shot".into(),
             severity: Severity::Warning,
@@ -562,8 +725,8 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             end_frame: s.end,
             tc_in: tc(s.start),
             tc_out: tc(s.end),
-            label: "Very short shot (inserted frame?)".into(),
-            detail: format!("{} frame(s), mean luma {:.1}", s.end - s.start + 1, s.avg_luma),
+            label,
+            detail: format!("{} frame(s), mean luma {:.1}", n, s.avg_luma),
             experimental: false,
             track: None,
             channel: None,
@@ -607,23 +770,58 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
     }
     let filtered: Vec<Cadence> = raw_groups
         .into_iter()
-        .filter(|g| g.runs.len() >= 4 || (g.runs.len() >= 3 && g.max_mad <= weak_max))
+        // Trois répétitions suffisent si elles sont nettes (écart faible ou copies exactes), ou au
+        // rythme d'une conversion (une par seconde, 24 dans 25).
+        .filter(|g| g.runs.len() >= 4 || (g.runs.len() >= 3 && (g.max_mad <= weak_max || g.runs.iter().all(|r| r.exact) || (g.interval - fps).abs() <= 1)))
         .collect();
     let merged = merge_groups(filtered, (fps_real * 1.5) as i64);
-    let cadences = collapse_families(merged);
+    let mut cadences = merge_overlapping(collapse_families(merged));
+
+    // Une répétition isolée au rythme d'une cadence du même plan en fait partie (un seul défaut,
+    // pas une cadence plus une « image répétée »).
+    let mut absorbed: HashSet<usize> = HashSet::new();
+    for g in cadences.iter_mut() {
+        loop {
+            let ids = g.ids();
+            let fits = |r: &RepeatRun| {
+                r.shot == g.shot
+                    && !ids.contains(&r.id)
+                    && g.run_lens.contains(&r.total)
+                    && g.runs.iter().any(|x| (1..=3).any(|k: i64| ((r.start - x.start).abs() - k * g.interval).abs() <= 1))
+            };
+            let Some(r) = runs.iter().find(|r| !absorbed.contains(&r.id) && fits(r)) else { break };
+            absorbed.insert(r.id);
+            g.start = g.start.min(r.start);
+            g.end = g.end.max(r.end);
+            g.max_mad = g.max_mad.max(r.max_mad);
+            g.runs.push(r.clone());
+            g.runs.sort_by_key(|x| x.start);
+        }
+    }
+    let cadences = merge_overlapping(cadences);
 
     let mut in_cadence: HashSet<usize> = HashSet::new();
     for g in &cadences {
         in_cadence.extend(g.ids());
         let lens: Vec<String> = g.run_lens.iter().map(|l| l.to_string()).collect();
+        // Le défaut couvre le plan quand la cadence va d'un bout à l'autre (moins d'un intervalle
+        // et demi de chaque côté) ; chaque copie reste repérée (occurrences).
+        let (mut start, mut end) = (g.start, g.end);
+        if let Some(sh) = shots.iter().find(|s| s.index == g.shot) {
+            let slack = g.interval * 3 / 2;
+            if g.start - sh.start <= slack && sh.end - g.end <= slack {
+                (start, end) = (sh.start, sh.end);
+            }
+        }
         events.push(Event {
             check: "temporal.cadence".into(),
             severity: Severity::Warning,
-            start_frame: g.start,
-            end_frame: g.end,
-            tc_in: tc(g.start),
-            tc_out: tc(g.end),
-            label: format!("Irregular cadence: {}", g.pattern),
+            start_frame: start,
+            end_frame: end,
+            tc_in: tc(start),
+            tc_out: tc(end),
+            // Une cadence parfaitement régulière (animation en 2) n'est pas « irrégulière ».
+            label: if g.pattern.starts_with("each image held") { format!("Regular cadence: {}", g.pattern) } else { format!("Irregular cadence: {}", g.pattern) },
             detail: format!(
                 "{} repeats of {} frames, every ~{} frames ({})",
                 g.runs.len(),
@@ -637,7 +835,7 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             thumbnail: None,
             id: 0,
             ignored: false,
-            occurrences: Vec::new(),
+            occurrences: g.runs.iter().map(|r| (r.start, r.end)).collect(),
         });
     }
 
@@ -673,10 +871,17 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
             if chain.len() >= 6 {
                 chain.iter().for_each(|&k| used[k] = true);
                 let (a0, a1) = (spikes[chain[0]], spikes[*chain.last().unwrap()]);
-                // Une chaîne contenue dans une autre déjà signalée n'apporte rien.
+                // Une chaîne contenue dans une autre déjà signalée n'apporte rien. Une cadence de
+                // répétitions sur le même passage est le même défaut (retime) : elle suffit.
                 if events.iter().any(|e: &Event| e.check == "temporal.dropped_cadence" && e.start_frame <= a0 && e.end_frame >= a1) {
                     continue;
                 }
+                if events.iter().any(|e: &Event| e.check == "temporal.cadence" && e.start_frame <= a1 && e.end_frame >= a0 && e.start_frame >= s.start && e.end_frame <= s.end) {
+                    continue;
+                }
+                let jumps: Vec<(i64, i64)> = chain.iter().map(|&k| (spikes[k], spikes[k])).collect();
+                let slack = base * 3 / 2;
+                let (a0, a1) = if a0 - s.start <= slack && s.end - a1 <= slack { (s.start, s.end) } else { (a0, a1) };
                 let hint = if base == 5 && fps == 25 { " (30 fps in 25?)" } else { "" };
                 events.push(Event {
                     check: "temporal.dropped_cadence".into(),
@@ -693,7 +898,7 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
                     thumbnail: None,
                     id: 0,
                     ignored: false,
-                    occurrences: Vec::new(),
+                    occurrences: jumps,
                 });
             }
         }
@@ -703,18 +908,28 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
         m.entry(g.shot).or_default().push(g);
         m
     });
-    for r in runs.iter().filter(|r| !in_cadence.contains(&r.id)) {
-        let source = r.start - 1;
+    // Un défaut de répétition commence à la première copie (A-B-B-C : le second B), pas à l'image
+    // d'origine : c'est l'image à remplacer dans un montage.
+    // Copies contenues dans un plan très court : c'est le même défaut (images insérées).
+    let micro: Vec<(i64, i64)> = events.iter().filter(|e| e.check == "temporal.micro_shot").map(|e| (e.start_frame, e.end_frame)).collect();
+    for r in runs.iter().filter(|r| !in_cadence.contains(&r.id) && !micro.iter().any(|(x, y)| r.start >= *x && r.end <= *y)) {
+        let first_copy = r.start;
+        // Une image unie tenue (noir, gris, slug) n'est pas un arrêt sur image : l'amorce noire
+        // d'un master ne doit pas le faire échouer (le noir est déjà signalé par dark_segment).
+        let flat = (r.start - 1..=r.end).all(|f| a.std.get(f.max(0) as usize).is_some_and(|sd| *sd < UNIFORM_STD));
+        if flat {
+            continue;
+        }
         if r.total >= st.hold_min_frames {
             events.push(Event {
                 check: "temporal.hold".into(),
                 severity: Severity::Error,
-                start_frame: source,
+                start_frame: first_copy,
                 end_frame: r.end,
-                tc_in: tc(source),
+                tc_in: tc(first_copy),
                 tc_out: tc(r.end),
                 label: "Freeze / frame hold".into(),
-                detail: format!("{} identical frames, max difference {:.4}", r.total, r.max_mad),
+                detail: format!("{} copies of the frame before ({} identical frames), max difference {:.4}", r.total - 1, r.total, r.max_mad),
                 experimental: false,
                 track: None,
                 channel: None,
@@ -732,12 +947,12 @@ pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase,
                 events.push(Event {
                     check: "temporal.repeat".into(),
                     severity: Severity::Warning,
-                    start_frame: source,
+                    start_frame: first_copy,
                     end_frame: r.end,
-                    tc_in: tc(source),
+                    tc_in: tc(first_copy),
                     tc_out: tc(r.end),
                     label: if r.total == 2 { "Repeated frame".into() } else { "Short repeated run".into() },
-                    detail: format!("{} identical frames, max difference {:.4}", r.total, r.max_mad),
+                    detail: if r.total == 2 { format!("copy of the frame before, max difference {:.4}", r.max_mad) } else { format!("{} copies of the frame before ({} identical frames), max difference {:.4}", r.total - 1, r.total, r.max_mad) },
                     experimental: false,
                     track: None,
                     channel: None,
@@ -762,9 +977,21 @@ mod tests {
         (0..SMALL_W * SMALL_H)
             .map(|i| {
                 let h = (i as u64).wrapping_mul(2654435761).wrapping_add(noise.wrapping_mul(7919)) % 5;
-                v.saturating_add(h as u8)
+                // Dégradé fixe : une vraie image n'est jamais uniforme.
+                v.saturating_add(h as u8 + (i % SMALL_W / 8) as u8)
             })
             .collect()
+    }
+
+    /// Amorce noire (images identiques et uniformes) : pas un arrêt sur image.
+    #[test]
+    fn noir_tenu_n_est_pas_un_arret() {
+        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(100, i)).collect();
+        for k in 20..45 {
+            f[k] = vec![16u8; SMALL_W * SMALL_H];
+        }
+        let ev = run(&f, &Settings::clean());
+        assert!(!ev.iter().any(|e| e.0 == "temporal.hold" || e.0 == "temporal.repeat"), "{ev:?}");
     }
 
     #[test]
@@ -778,7 +1005,89 @@ mod tests {
         let r = analyze(&a, &st, 25.0, TcBase { fps: 25, drop: false }, 0);
         let h: Vec<_> = r.events.iter().filter(|e| e.check == "temporal.hold").collect();
         assert_eq!(h.len(), 1);
-        assert_eq!((h[0].start_frame, h[0].end_frame), (20, 26));
+        // Images 20 à 26 identiques : les copies sont 21 à 26.
+        assert_eq!((h[0].start_frame, h[0].end_frame), (21, 26));
+    }
+
+    /// Plan sombre qui bouge lentement : environ 8 % des points changent d'un niveau à chaque image
+    /// (écart moyen 0,08, sous le seuil GOP de 0,12). Pas une répétition ; un vrai arrêt au milieu
+    /// reste un arrêt.
+    #[test]
+    fn plan_sombre_lent_sans_fausse_repetition() {
+        let st = Settings::gop();
+        let mut a = TemporalAnalyzer::new(&st);
+        let n = SMALL_W * SMALL_H;
+        let mut img = vec![20u8; n];
+        for i in 0..120usize {
+            let held = (60..70).contains(&i);
+            if !held {
+                for k in 0..n / 12 {
+                    let p = (k * 12 + i * 7) % n;
+                    img[p] = if img[p] == 20 { 21 } else { 20 };
+                }
+            }
+            let shaded: Vec<u8> = img.iter().enumerate().map(|(p, v)| v + (p % SMALL_W / 8) as u8).collect();
+            a.push(&shaded);
+        }
+        let r = analyze(&a, &st, 25.0, TcBase { fps: 25, drop: false }, 0);
+        let rep: Vec<_> = r.events.iter().filter(|e| e.check.starts_with("temporal.")).map(|e| (e.check.clone(), e.start_frame, e.end_frame)).collect();
+        assert_eq!(rep, vec![("temporal.hold".to_string(), 60, 69)], "{rep:?}");
+    }
+
+    fn run(frames: &[Vec<u8>], st: &Settings) -> Vec<(String, String, i64, i64, usize)> {
+        let mut a = TemporalAnalyzer::new(st);
+        frames.iter().for_each(|f| a.push(f));
+        let r = analyze(&a, st, 25.0, TcBase { fps: 25, drop: false }, 0);
+        r.events.into_iter().map(|e| (e.check, e.label, e.start_frame, e.end_frame, e.occurrences.len())).collect()
+    }
+
+    /// A-B-B-C : la répétition signalée est le second B.
+    #[test]
+    fn la_copie_est_signalee_pas_l_original() {
+        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(100, i)).collect();
+        f[31] = f[30].clone();
+        let ev = run(&f, &Settings::clean());
+        assert_eq!(ev, vec![("temporal.repeat".into(), "Repeated frame".into(), 31, 31, 0)], "{ev:?}");
+    }
+
+    /// 24 dans 25 : une copie exacte toutes les 25 images. Un seul défaut sur tout le plan, chaque
+    /// copie repérée ; trois copies suffisent.
+    #[test]
+    fn conversion_24_25_sur_tout_le_plan() {
+        let mut f: Vec<Vec<u8>> = (0..90).map(|i| frame(100, i)).collect();
+        for k in [12, 37, 62, 87] {
+            f[k] = f[k - 1].clone();
+        }
+        let ev = run(&f, &Settings::gop());
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!((ev[0].0.as_str(), ev[0].2, ev[0].3, ev[0].4), ("temporal.cadence", 0, 89, 4), "{ev:?}");
+        assert!(ev[0].1.contains("24 fps in 25"), "{ev:?}");
+        let ev3 = run(&f[..80], &Settings::gop());
+        assert_eq!(ev3.iter().filter(|e| e.0 == "temporal.cadence").count(), 1, "{ev3:?}");
+        assert!(!ev3.iter().any(|e| e.0 == "temporal.repeat"), "{ev3:?}");
+    }
+
+    /// Deux images rouges insérées : un seul défaut, pas aussi une « image répétée ».
+    #[test]
+    fn deux_images_unies_un_seul_defaut() {
+        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(100, i)).collect();
+        f[30] = vec![200u8; SMALL_W * SMALL_H];
+        f[31] = vec![200u8; SMALL_W * SMALL_H];
+        let ev = run(&f, &Settings::clean());
+        assert_eq!(ev, vec![("temporal.micro_shot".into(), "2 inserted flat frames (grey, colour)".into(), 30, 31, 0)], "{ev:?}");
+    }
+
+    /// Image presque noire avec du grain, dans un plan sombre (pas de saut franc).
+    #[test]
+    fn image_presque_noire_avec_grain() {
+        // Plan sombre (luma 20) : l'image insérée (luma 8) ne fait pas un saut de changement de plan.
+        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(20, i)).collect();
+        f[30] = frame(8, 999);
+        let ev = run(&f, &Settings::clean());
+        assert!(ev.iter().any(|e| e.1 == "Isolated near-black frame" && e.2 == 30), "{ev:?}");
+        // Sans image insérée : rien.
+        let f: Vec<Vec<u8>> = (0..60).map(|i| frame(20, i)).collect();
+        assert!(run(&f, &Settings::clean()).is_empty());
     }
 
     #[test]

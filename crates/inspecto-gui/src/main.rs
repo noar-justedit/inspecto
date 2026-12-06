@@ -8,6 +8,7 @@ mod draw;
 mod filter;
 mod i18n;
 mod player;
+mod shots;
 mod spec_ui;
 mod timeline;
 mod update;
@@ -18,7 +19,7 @@ use checks::ProfileSource;
 use inspecto_core::preset::Preset;
 use eframe::egui::{self, CornerRadius, FontFamily, FontId, Key, Margin, RichText, Sense, Stroke, Vec2};
 use i18n::{t, Lang};
-use inspecto_core::analyze::{self, FileReport, Verdict};
+use inspecto_core::analyze::{self, AnalysisRange, FileReport, Verdict};
 use inspecto_core::event::{Severity, TcCtx};
 use inspecto_core::control::Control;
 use inspecto_core::profile::{Profile, ProfileKind};
@@ -78,6 +79,8 @@ struct Saved {
     lang: Option<Lang>,
     /// Vumètres en true peak plutôt qu'en crête des échantillons.
     meters_true_peak: bool,
+    /// Zone d'analyse par fichier (chemin → zone).
+    ranges: BTreeMap<String, AnalysisRange>,
 }
 
 pub struct App {
@@ -94,6 +97,8 @@ pub struct App {
     collapsed: BTreeSet<&'static str>,
     open_settings: Option<&'static str>,
     ignored: BTreeMap<String, BTreeSet<String>>,
+    /// Zone d'analyse par fichier (chemin → zone) : les défauts hors zone ne comptent pas.
+    ranges: BTreeMap<String, AnalysisRange>,
     reference: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,
     control: Arc<Control>,
@@ -104,6 +109,8 @@ pub struct App {
     /// Défauts affichés (liste, timeline, ↑ ↓).
     filter: filter::IssueFilter,
     player: Option<Player>,
+    /// Vignettes des plans du fichier affiché (piste « Shots »).
+    shot_thumbs: Option<shots::ShotThumbs>,
     timeline: TimelineState,
     view: viewer::View,
     /// Largeur de l'image « ajustée » dans l'aperçu (sert au bouton 1:1).
@@ -143,6 +150,7 @@ impl App {
             collapsed: BTreeSet::new(),
             open_settings: None,
             ignored: saved.ignored,
+            ranges: saved.ranges,
             reference: None,
             shared: Arc::new(Mutex::new(shared)),
             control: Arc::new(Control::new()),
@@ -151,6 +159,7 @@ impl App {
             scroll_to_selected: false,
             filter: filter::IssueFilter::default(),
             player: None,
+            shot_thumbs: None,
             timeline: TimelineState::default(),
             view: viewer::View::default(),
             preview_fit_w: 1.0,
@@ -192,6 +201,8 @@ impl App {
             self.selected = i;
             self.selected_event = None;
             self.player = None;
+            // L'extraction des vignettes du fichier précédent s'arrête (et son FFmpeg avec).
+            self.shot_thumbs = None;
             self.timeline = TimelineState::default();
             self.view = viewer::View::default();
         }
@@ -200,6 +211,7 @@ impl App {
     fn start(&mut self, ctx: &egui::Context) {
         let Some(tools) = self.tools.clone() else { return };
         self.player = None;
+        self.shot_thumbs = None;
         self.selected_event = None;
         let files = self.files.clone();
         let profile = self.profile.clone();
@@ -208,6 +220,7 @@ impl App {
         let control = self.control.clone();
         control.reset();
         let ignored = self.ignored.clone();
+        let ranges = self.ranges.clone();
         {
             let mut s = shared.lock().unwrap();
             s.running = true;
@@ -250,6 +263,7 @@ impl App {
                 if let Some(keys) = ignored.get(&r.path) {
                     r.apply_ignored(keys);
                 }
+                r.set_range(ranges.get(&r.path).cloned());
                 if let Some(slot) = shared.lock().unwrap().reports.get_mut(i) {
                     *slot = Some(r.clone());
                 }
@@ -263,11 +277,13 @@ impl App {
             for ((i, _), mut r) in done.iter().zip(reports) {
                 // Les contrôles sur le lot renumérotent : on réapplique les défauts ignorés, tels
                 // qu'ils sont à l'écran (l'utilisateur a pu en ignorer pendant que le lot tournait).
-                let keys: BTreeSet<String> = match s.reports.get(*i).and_then(|x| x.as_ref()) {
-                    Some(shown) => shown.events.iter().filter(|e| e.ignored).map(|e| e.key()).collect(),
-                    None => ignored.get(&r.path).cloned().unwrap_or_default(),
+                // Même chose pour la zone d'analyse : celle de l'écran, pas celle du début du lot.
+                let (keys, range): (BTreeSet<String>, Option<AnalysisRange>) = match s.reports.get(*i).and_then(|x| x.as_ref()) {
+                    Some(shown) => (shown.events.iter().filter(|e| e.ignored).map(|e| e.key()).collect(), shown.range.clone()),
+                    None => (ignored.get(&r.path).cloned().unwrap_or_default(), ranges.get(&r.path).cloned()),
                 };
                 r.apply_ignored(&keys);
+                r.set_range(range);
                 if let Some(slot) = s.reports.get_mut(*i) {
                     *slot = Some(r);
                 }
@@ -288,7 +304,8 @@ impl App {
             s.status = t(lang, "Preparing thumbnails").into();
         }
         std::thread::spawn(move || {
-            let mut reports: Vec<FileReport> = shared.lock().unwrap().reports.iter().flatten().cloned().collect();
+            // Les défauts hors de la zone d'analyse de chaque fichier ne vont pas dans le rapport.
+            let mut reports: Vec<FileReport> = shared.lock().unwrap().reports.iter().flatten().map(|r| r.for_report()).collect();
             for r in reports.iter_mut() {
                 report::add_thumbnails(&tools, r);
             }
@@ -338,14 +355,13 @@ impl App {
         }
     }
 
-    /// Défauts positionnés, dans l'ordre du fichier : (index, première image).
-    /// Défauts visibles placés dans le temps, triés par image de début.
+    /// Défauts visibles placés dans le temps, triés par image de début : (index, première image).
     fn positioned(&self, r: &FileReport) -> Vec<(usize, i64)> {
         let mut v: Vec<(usize, i64)> = r
             .events
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.start_frame >= 0 && self.filter.visible(e))
+            .filter(|(_, e)| e.start_frame >= 0 && self.filter.visible(e) && r.in_range(e))
             .map(|(i, e)| (i, e.start_frame))
             .collect();
         v.sort_by_key(|x| x.1);
@@ -358,6 +374,27 @@ impl App {
         if let (Some(p), Some(e)) = (self.player.as_mut(), r.events.get(i)) {
             if e.start_frame >= 0 {
                 p.seek(e.start_frame);
+            }
+        }
+    }
+
+    /// Change la zone d'analyse du fichier affiché (`None` : tout le fichier).
+    fn set_range(&mut self, range: Option<AnalysisRange>) {
+        let Some(f) = self.selected else { return };
+        let mut s = self.shared.lock().unwrap();
+        let Some(Some(r)) = s.reports.get_mut(f) else { return };
+        match &range {
+            Some(z) => {
+                self.ranges.insert(r.path.clone(), z.clone());
+            }
+            None => {
+                self.ranges.remove(&r.path);
+            }
+        }
+        r.set_range(range);
+        if let Some(i) = self.selected_event {
+            if !r.events.get(i).is_some_and(|e| r.in_range(e)) {
+                self.selected_event = None;
             }
         }
     }
@@ -620,6 +657,7 @@ impl eframe::App for App {
             update_dismissed: self.update_dismissed.clone(),
             lang: Some(self.lang),
             meters_true_peak: self.meters_true_peak,
+            ranges: self.ranges.clone(),
         };
         if let Ok(j) = serde_json::to_string(&saved) {
             storage.set_string("inspecto", j);
@@ -972,16 +1010,21 @@ impl App {
         }
     }
 
+    /// Choix de clips dans le sélecteur de fichiers du système.
+    fn browse(&mut self) {
+        if let Some(v) = rfd::FileDialog::new().pick_files() {
+            self.add(&v);
+        }
+    }
+
     fn files_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, running: bool) {
         let lang = self.lang;
         card(ui, |ui| {
             section(ui, t(lang, "Files"));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!running, egui::Button::new(t(lang, "Add files"))).clicked() {
-                    if let Some(v) = rfd::FileDialog::new().pick_files() {
-                        self.add(&v);
-                    }
+                if ui.add_enabled(!running, egui::Button::new(t(lang, "Browse"))).on_hover_text(t(lang, "Choose clips to add")).clicked() {
+                    self.browse();
                 }
                 if ui.add_enabled(!running, egui::Button::new(t(lang, "Add folder"))).clicked() {
                     if let Some(d) = rfd::FileDialog::new().pick_folder() {
@@ -1004,12 +1047,19 @@ impl App {
             let list_h = ui.available_height() - 200.0 - 44.0;
             let mut remove = None;
             let mut clicked = None;
+            let mut browse = false;
             egui::ScrollArea::vertical().max_height(list_h.max(80.0)).show(ui, |ui| {
                 if self.files.is_empty() {
                     row(ui, false, |ui| {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| ui.label(RichText::new(t(lang, "Drop files or folders here")).color(TEXT3)));
-                        ui.add_space(24.0);
+                        ui.add_space(20.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(t(lang, "Drop files or folders here")).color(TEXT3));
+                            ui.add_space(8.0);
+                            if ui.add_enabled(!running, egui::Button::new(t(lang, "Browse"))).clicked() {
+                                browse = true;
+                            }
+                        });
+                        ui.add_space(20.0);
                     });
                 }
                 for (i, f) in self.files.iter().enumerate() {
@@ -1049,6 +1099,9 @@ impl App {
             });
             if let Some(i) = clicked {
                 self.select_file(Some(i));
+            }
+            if browse {
+                self.browse();
             }
             if let Some(i) = remove {
                 self.files.remove(i);
@@ -1202,7 +1255,9 @@ impl App {
         ui.horizontal(|ui| {
             section(ui, t(lang, "Issues"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{shown_n} / {}", r.events.len())).font(mono(11.0)).color(TEXT3));
+                // Total : les défauts de la zone d'analyse (ceux d'en dehors ne comptent pas).
+                let total = r.events.iter().filter(|e| r.in_range(e)).count();
+                ui.label(RichText::new(format!("{shown_n} / {total}")).font(mono(11.0)).color(TEXT3));
             });
         });
         ui.add_space(6.0);
@@ -1210,7 +1265,7 @@ impl App {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             if self.filter.ui(ui, lang, r) {
                 if let Some(i) = self.selected_event {
-                    if !r.events.get(i).is_some_and(|e| self.filter.visible(e)) {
+                    if !r.events.get(i).is_some_and(|e| self.filter.visible(e) && r.in_range(e)) {
                         self.selected_event = None;
                     }
                 }
@@ -1293,7 +1348,8 @@ impl App {
                 ui.add_space(-3.0);
             }
             if shown_n == 0 && !r.events.is_empty() {
-                ui.label(RichText::new(t(lang, "No issue matches the filter")).color(TEXT3));
+                let msg = if r.events.iter().all(|e| !r.in_range(e)) { "Every issue is outside the analysis range" } else { "No issue matches the filter" };
+                ui.label(RichText::new(t(lang, msg)).color(TEXT3));
             }
             ui.add_space(6.0);
             ui.label(RichText::new(t(lang, "Experimental checks are indicative: confirm by eye.")).size(11.5).color(TEXT4));
@@ -1318,7 +1374,7 @@ impl App {
         // Un défaut masqué (filtre, « ignorés » cachés) ne reste pas sélectionné.
         if let Some(i) = self.selected_event {
             let ignored_now = ignore == Some(i) && !r.events.get(i).is_some_and(|e| e.ignored);
-            if !r.events.get(i).is_some_and(|e| self.filter.visible(e)) || (ignored_now && !self.filter.show_ignored) {
+            if !r.events.get(i).is_some_and(|e| self.filter.visible(e) && r.in_range(e)) || (ignored_now && !self.filter.show_ignored) {
                 self.selected_event = None;
             }
         }
@@ -1329,13 +1385,25 @@ impl App {
         let ctx = tc_ctx(r);
         let Some(p) = self.player.as_ref() else { return };
         let (total, playhead, track, marks) = (p.media.frames, p.frame, p.track, (p.mark_in, p.mark_out));
+        // Vignettes des plans : relancées quand le fichier ou son découpage change.
+        let stale = self.shot_thumbs.as_ref().is_none_or(|s| s.path.as_path() != Path::new(&r.path) || s.shots() != r.shot_list.as_slice());
+        if stale {
+            self.shot_thumbs = match (self.tools.clone(), r.media.as_ref().and_then(|m| m.main_video().map(|v| (m.container_short(), v.index)))) {
+                (Some(tools), Some((container, index))) if !r.shot_list.is_empty() => {
+                    Some(shots::ShotThumbs::start(tools, Path::new(&r.path), container, index, ctx.rate, r.shot_list.clone(), ui.ctx().clone()))
+                }
+                _ => None,
+            };
+        }
+        let thumbs = self.shot_thumbs.as_mut().map(|s| s.textures(ui.ctx())).unwrap_or_default();
         let mut actions = Vec::new();
         card_with_gap(ui, 0.0, |ui| {
             let mask = self.filter.mask(r);
-            actions = timeline::show(ui, lang, &mut self.timeline, r, &mask, &ctx, total, playhead, self.selected_event, track, marks);
+            let range = r.range.as_ref().map(|z| (z.start, z.end));
+            actions = timeline::show(ui, lang, &mut self.timeline, r, &mask, &ctx, total, playhead, self.selected_event, track, marks, &thumbs, range);
         });
-        for a in actions {
-            match a {
+        for action in actions {
+            match action {
                 Action::Seek(f) => {
                     if let Some(p) = self.player.as_mut() {
                         p.seek(f);
@@ -1352,6 +1420,19 @@ impl App {
                         p.set_track(k);
                     }
                 }
+                Action::RangeIn | Action::RangeOut => {
+                    let last = total.max(1) - 1;
+                    let (a, b) = r.range.as_ref().map(|z| (z.start, z.end)).unwrap_or((0, last));
+                    // Un début placé après la fin repousse la fin au bout du fichier (et l'inverse).
+                    let (a, b) = match action {
+                        Action::RangeIn if playhead > b => (playhead, last),
+                        Action::RangeIn => (playhead, b),
+                        _ if playhead < a => (0, playhead),
+                        _ => (a, playhead),
+                    };
+                    self.set_range(Some(AnalysisRange { start: a, end: b, tc_in: ctx.tc(a), tc_out: ctx.tc(b) }));
+                }
+                Action::RangeClear => self.set_range(None),
             }
         }
     }

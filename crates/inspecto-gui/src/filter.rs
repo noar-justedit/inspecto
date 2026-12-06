@@ -51,7 +51,7 @@ impl IssueFilter {
 
     /// Masque de visibilité, dans l'ordre des événements du rapport.
     pub fn mask(&self, r: &FileReport) -> Vec<bool> {
-        r.events.iter().map(|e| self.visible(e)).collect()
+        r.events.iter().map(|e| self.visible(e) && r.in_range(e)).collect()
     }
 
     /// Un bouton par type présent dans le rapport. Renvoie `true` si le filtre a changé.
@@ -69,7 +69,7 @@ impl IssueFilter {
     fn chip(&mut self, ui: &mut egui::Ui, lang: Lang, r: &FileReport, g: &'static str) -> bool {
         // Contrôles présents dans ce type, dans l'ordre du catalogue, avec leur nombre de défauts.
         let mut kinds: Vec<(&'static str, String, usize)> = Vec::new();
-        for e in r.events.iter().filter(|e| group_of(e) == g && (self.show_ignored || !e.ignored)) {
+        for e in r.events.iter().filter(|e| group_of(e) == g && (self.show_ignored || !e.ignored) && r.in_range(e)) {
             let id = check_of(&e.check);
             match kinds.iter_mut().find(|k| k.0 == id) {
                 Some(k) => k.2 += 1,

@@ -131,7 +131,7 @@ fn gamut(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> (f64, f64)
 
 /// Lance la passe et renvoie une mesure par image. Une passe qui échoue est une erreur :
 /// elle ne doit jamais passer pour « aucun défaut ».
-pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl: &Control) -> anyhow::Result<Vec<FrameStats>> {
+pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Vec<FrameStats>> {
     anyhow::ensure!(v.width > 0 && v.height > 0, "video stream without dimensions");
     let tmp = crate::tools::TempDir::new("stats")?;
     let mf = measure_format(v);
@@ -139,12 +139,14 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl
     let graph = format!(
         "[0:{idx}]{pre}split=4[a][b][r][c];\
          [a]signalstats=stat=tout+vrep+brng,idet,metadata=mode=print:file=stats.txt[ao];\
-         [r]extractplanes=y,scale=1:ih:flags=area,bbox=min_val={lim},metadata=mode=print:file=rows.txt[ro];\
-         [c]extractplanes=y,scale=iw:1:flags=area,bbox=min_val={lim},metadata=mode=print:file=cols.txt[co];\
+         [r]extractplanes=y,{rows},bbox=min_val={lim},metadata=mode=print:file=rows.txt[ro];\
+         [c]extractplanes=y,{cols},bbox=min_val={lim},metadata=mode=print:file=cols.txt[co];\
          [b]scale={w4}:{h4}:flags=area,format=yuv444p16le[bo]",
         idx = v.index,
         pre = mf.convert,
         lim = active_min_val(mf.depth),
+        rows = area_steps(v.width as usize, true),
+        cols = area_steps(v.height as usize, false),
     );
     let mut child = crate::tools::command(&tools.ffmpeg)
         .current_dir(&tmp.0)
@@ -168,7 +170,12 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl
             break;
         }
         match out.read_exact(&mut buf) {
-            Ok(()) => gam.push(gamut(&buf, n, mf.full_range, mf.kr, mf.kb)),
+            Ok(()) => {
+                gam.push(gamut(&buf, n, mf.full_range, mf.kr, mf.kb));
+                if v.frame_rate > 0.0 {
+                    meter.at(gam.len() as f64 / v.frame_rate);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => {
                 failure = Some(e);
@@ -218,18 +225,40 @@ fn active_min_val(depth: u32) -> i64 {
     (ACTIVE_LIMIT * ((1u64 << depth) - 1) as f64).floor() as i64
 }
 
-/// Lit la sortie de `bbox` (après réduction à une colonne ou une ligne de moyennes) : une entrée
-/// par image, `None` si l'image est entièrement noire.
+/// Réduit l'image à une colonne (`horizontal`) ou une ligne de moyennes, par étapes d'au plus
+/// 8 pour 1 : en une seule étape, la moyenne `area` de swscale est fausse au-delà d'environ
+/// 200 pour 1 (Y=28 donne 14 en 1080p ; vérifié avec FFmpeg 8.1).
+fn area_steps(mut n: usize, horizontal: bool) -> String {
+    let mut steps = Vec::new();
+    while n > 1 {
+        n = n.div_ceil(8);
+        steps.push(if horizontal { format!("scale={n}:ih:flags=area") } else { format!("scale=iw:{n}:flags=area") });
+    }
+    if steps.is_empty() {
+        steps.push("null".into());
+    }
+    steps.join(",")
+}
+
+/// Lit la sortie de `bbox` (après réduction à une colonne ou une ligne de moyennes), rangée par
+/// numéro d'image : `bbox` n'écrit rien pour une image entièrement noire (pas même sa ligne
+/// `frame:`), ces images restent à `None`.
 fn parse_bbox(lines: impl Iterator<Item = String>, lo: &str, hi: &str) -> Vec<Option<(i64, i64)>> {
     let mut out: Vec<Option<(i64, i64)>> = Vec::new();
     let mut cur = (None::<i64>, None::<i64>);
-    let mut open = false;
+    let mut open: Option<usize> = None;
+    let store = |out: &mut Vec<Option<(i64, i64)>>, n: usize, v: Option<(i64, i64)>| {
+        if out.len() <= n {
+            out.resize(n + 1, None);
+        }
+        out[n] = v;
+    };
     for line in lines {
-        if line.starts_with("frame:") {
-            if open {
-                out.push(cur.0.zip(cur.1));
+        if let Some(rest) = line.strip_prefix("frame:") {
+            if let Some(n) = open {
+                store(&mut out, n, cur.0.zip(cur.1));
             }
-            open = true;
+            open = rest.split_whitespace().next().and_then(|x| x.parse().ok());
             cur = (None, None);
             continue;
         }
@@ -241,8 +270,8 @@ fn parse_bbox(lines: impl Iterator<Item = String>, lo: &str, hi: &str) -> Vec<Op
             }
         }
     }
-    if open {
-        out.push(cur.0.zip(cur.1));
+    if let Some(n) = open {
+        store(&mut out, n, cur.0.zip(cur.1));
     }
     out
 }
@@ -541,9 +570,16 @@ mod tests {
 
     #[test]
     fn zone_non_noire_lue_image_par_image() {
-        let txt = "frame:0    pts:0\nlavfi.bbox.x1=0\nlavfi.bbox.x2=0\nlavfi.bbox.y1=140\nlavfi.bbox.y2=939\nframe:1    pts:1\nframe:2    pts:2\nlavfi.bbox.y1=0\nlavfi.bbox.y2=1079\n";
+        // Comme FFmpeg l'écrit : les images 1 et 2 (noires) n'ont aucune entrée.
+        let txt = "frame:0    pts:0\nlavfi.bbox.x1=0\nlavfi.bbox.x2=0\nlavfi.bbox.y1=140\nlavfi.bbox.y2=939\nframe:3    pts:3\nlavfi.bbox.y1=0\nlavfi.bbox.y2=1079\n";
         let r = parse_bbox(txt.lines().map(String::from), "lavfi.bbox.y1", "lavfi.bbox.y2");
-        assert_eq!(r, vec![Some((140, 939)), None, Some((0, 1079))]);
+        assert_eq!(r, vec![Some((140, 939)), None, None, Some((0, 1079))]);
+    }
+
+    #[test]
+    fn reduction_par_etapes() {
+        assert_eq!(area_steps(1920, true), "scale=240:ih:flags=area,scale=30:ih:flags=area,scale=4:ih:flags=area,scale=1:ih:flags=area");
+        assert_eq!(area_steps(1, false), "null");
     }
 
     #[test]
