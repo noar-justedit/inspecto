@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "inspecto-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "inspecto-core",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "inspecto-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "genpdf",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "inspecto-gui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "cpal",

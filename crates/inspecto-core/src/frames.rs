@@ -24,13 +24,14 @@ pub fn for_each_gray_frame(
     path: &Path,
     container: &str,
     v: &VideoStream,
+    window: Option<&crate::tools::Window>,
     ctl: &Control,
     mut on_frame: impl FnMut(u64, &[u8]),
 ) -> anyhow::Result<DecodeReport> {
     let size = v.width as usize * v.height as usize;
     anyhow::ensure!(size > 0, "video stream without dimensions");
     let mut child = crate::tools::command(&tools.ffmpeg)
-        .args(crate::tools::input_opts(container))
+        .args(crate::tools::input_opts(container, window))
         .arg("-i")
         .arg(path)
         .args(["-map", &format!("0:{}", v.index), "-an", "-sn", "-dn", "-vf", "format=gray"])

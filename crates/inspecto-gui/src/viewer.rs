@@ -81,8 +81,11 @@ impl App {
                         + f.layout_no_wrap(fr.clone(), mono(14.0), TEXT).size().x
                 }) + 60.0;
                 ui.add_space(((w - text_w) / 2.0).max(0.0));
-                let (vl, vc) = verdict_style(r.verdict);
-                badge(ui, vl, vc);
+                // Pas de verdict avant l'analyse (aperçu).
+                if !self.is_preview() {
+                    let (vl, vc) = verdict_style(r.verdict);
+                    badge(ui, vl, vc);
+                }
                 ui.add(egui::Label::new(RichText::new(&name).size(14.0).color(TEXT2)).truncate());
                 ui.label(RichText::new("–").color(TEXT4));
                 ui.label(RichText::new(tc).font(mono(24.0)).strong().color(TEXT));
@@ -232,7 +235,7 @@ impl App {
                 .iter()
                 .find(|w| w.track as usize == k + 1)
                 .and_then(|w| {
-                    let i = ((frame as f64 / fps) / w.window_s) as usize;
+                    let i = w.window_at(frame as f64 / fps)?;
                     if tp { w.true_peaks.get(i).copied() } else { w.peaks.get(i).copied() }
                 })
                 .unwrap_or(0.0);

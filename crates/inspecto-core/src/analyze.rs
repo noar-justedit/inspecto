@@ -48,6 +48,9 @@ pub struct FileReport {
     /// entièrement hors zone ne comptent pas. Aucune = tout le fichier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<AnalysisRange>,
+    /// Portion lue, si l'analyse n'a pas porté sur tout le fichier : rien n'a été vérifié en dehors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<AnalysisRange>,
     pub events: Vec<Event>,
     pub stats: Option<StatsSummary>,
     pub audio: Vec<ChannelSummary>,
@@ -81,6 +84,14 @@ impl FileReport {
         FileReport { verdict: Verdict::Ok, error: None, ..FileReport::failed(path, profile, String::new()) }
     }
 
+    /// Fichier pas encore analysé, seulement lu par ffprobe : sert à le regarder et à choisir la
+    /// portion à analyser avant l'analyse.
+    pub fn probed(tools: &Tools, path: &Path, profile: ProfileKind) -> anyhow::Result<FileReport> {
+        let path = crate::tools::absolute(path);
+        let info = probe::probe(tools, &path)?;
+        Ok(FileReport { media: Some(info), ..FileReport::empty(&path, profile) })
+    }
+
     /// Rapport d'un fichier qui n'a pas pu être analysé.
     pub(crate) fn failed(path: &Path, profile: ProfileKind, err: String) -> FileReport {
         FileReport {
@@ -95,6 +106,7 @@ impl FileReport {
             shots: 0,
             shot_list: Vec::new(),
             range: None,
+            part: None,
             events: Vec::new(),
             stats: None,
             audio: Vec::new(),
@@ -128,9 +140,17 @@ impl FileReport {
     /// Une zone qui ne tient plus dans le fichier (fichier remplacé par une version plus courte)
     /// est abandonnée : tout le fichier compte.
     pub fn set_range(&mut self, range: Option<AnalysisRange>) {
-        let last = self.decoded_frames as i64 - 1;
-        self.range = range.filter(|z| z.start <= z.end && (self.decoded_frames == 0 || z.end <= last));
+        let last = self.total_frames() - 1;
+        self.range = range.filter(|z| z.start <= z.end && (last < 0 || z.end <= last));
         self.refresh_verdict();
+    }
+
+    /// Nombre d'images du fichier entier (même après l'analyse d'une portion) : compteur du
+    /// conteneur, durée, ou images décodées.
+    pub fn total_frames(&self) -> i64 {
+        let decoded = self.part.as_ref().map(|z| z.start).unwrap_or(0) + self.decoded_frames as i64;
+        let announced = self.media.as_ref().and_then(|m| m.main_video().map(|v| v.nb_frames.unwrap_or(0) as i64).max(Some((m.duration_s * m.main_video().map(|v| v.frame_rate).unwrap_or(0.0)).round() as i64))).unwrap_or(0);
+        decoded.max(announced)
     }
 
     /// Copie pour un rapport : seulement les défauts de la zone d'analyse. Ils gardent leur numéro
@@ -212,11 +232,25 @@ pub fn analyze_file(
     progress: &(dyn Fn(f32) + Sync),
     ctl: &Control,
 ) -> FileReport {
+    analyze_part(tools, path, profile, reference, None, progress, ctl)
+}
+
+/// Analyse d'une portion du fichier seulement : `part` = (première image, dernière image),
+/// relatives au début du fichier. Les défauts gardent leurs images et leurs TC du fichier entier.
+pub fn analyze_part(
+    tools: &Tools,
+    path: &Path,
+    profile: &Profile,
+    reference: Option<&Path>,
+    part: Option<(i64, i64)>,
+    progress: &(dyn Fn(f32) + Sync),
+    ctl: &Control,
+) -> FileReport {
     // Certaines passes changent de dossier de travail : tout le monde reçoit un chemin absolu.
     let path = &crate::tools::absolute(path);
     let reference = reference.map(crate::tools::absolute);
     // Une erreur de programmation dans une passe ne doit pas faire tomber tout le lot.
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(tools, path, profile, reference.as_deref(), progress, ctl)));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(tools, path, profile, reference.as_deref(), part, progress, ctl)));
     match run {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => FileReport::failed(path, profile.kind, e.to_string()),
@@ -241,6 +275,7 @@ fn run(
     path: &Path,
     p: &Profile,
     reference: Option<&Path>,
+    part: Option<(i64, i64)>,
     progress: &(dyn Fn(f32) + Sync),
     ctl: &Control,
 ) -> anyhow::Result<FileReport> {
@@ -256,10 +291,16 @@ fn run(
     let rate = video.as_ref().map(|v| v.frame_rate).filter(|r| *r > 0.0).unwrap_or(25.0);
     let ctx = TcCtx { base, start, rate };
     let container = info.container.as_str();
+    // Portion : toutes les passes lisent de `w0` à la fin de la portion ; elles comptent les images
+    // depuis `w0` (TC justes avec `wctx`), décalées à la fin vers les images du fichier.
+    let window = part.filter(|(a, b)| *a >= 0 && a <= b).map(|(a, b)| crate::tools::Window { start: a, end: b, rate });
+    let win = window.as_ref();
+    let w0 = window.map(|w| w.start).unwrap_or(0);
+    let wctx = TcCtx { start: start + w0, ..ctx };
     let mut events: Vec<Event> = Vec::new();
 
     const LUMA: &[&str] = &["decode", "temporal", "single", "dropped", "borders", "sharpness", "faces", "upscale"];
-    const STATS: &[&str] = &["legal", "levels", "saturation", "gamut", "bw", "log", "vrep", "interlace", "letterbox"];
+    const STATS: &[&str] = &["legal", "levels", "saturation", "gamut", "bw", "log", "vrep", "interlace", "letterbox", "edit_warning"];
     const AUDIO: &[&str] = &["audio_levels", "silence", "dropouts", "tone"];
     const PROGRAM: &[&str] = &["phase", "loudness", "true_peak"];
     let any = |ids: &[&str]| ids.iter().any(|c| p.on(c));
@@ -269,6 +310,11 @@ fn run(
     let need_stream = p.on("stream") || spec.is_some_and(|s| s.video_mbps_min.is_some() || s.video_mbps_max.is_some());
 
     let (expected, exact) = announced_frames(&info, rate);
+    let (expected, exact) = match window {
+        // Une portion qui dépasse la fin du fichier s'arrête à la fin.
+        Some(w) => ((w.frames() as u64).min(expected.saturating_sub(w0 as u64)).max(1), exact && (w.end as u64) >= expected),
+        None => (expected, exact),
+    };
     let programs = audio::programs(&info.audio);
 
     let luma_out = Mutex::new(None);
@@ -280,7 +326,11 @@ fn run(
 
     // Avancement : une jauge par passe ; la barre suit la plus en retard. La durée vient du
     // conteneur, sinon du nombre d'images annoncé.
-    let duration = if info.duration_s > 0.0 { info.duration_s } else { expected as f64 / rate };
+    let duration = match window {
+        Some(_) => expected as f64 / rate,
+        None if info.duration_s > 0.0 => info.duration_s,
+        None => expected as f64 / rate,
+    };
     let need_audio = !info.audio.is_empty() && (any(AUDIO) || any(PROGRAM));
     let luma_m = Meter::new(expected.max(1) as f64);
     let stats_m = Meter::new(duration);
@@ -343,7 +393,7 @@ fn run(
                 let (b_on, s_on) = (p.on("borders"), p.on("sharpness") || p.on("upscale"));
                 let face_tx = face_tx;
                 let fk = faces::FaceAnalyzer::factor(w);
-                let r = frames::for_each_gray_frame(tools, path, container, v, ctl, |n, luma| {
+                let r = frames::for_each_gray_frame(tools, path, container, v, win, ctl, |n, luma| {
                     let f = n as i64;
                     ta.push(luma);
                     if b_on && BorderAnalyzer::wants(f) {
@@ -371,7 +421,7 @@ fn run(
                 // Entrelacement : seulement si le fichier ne se déclare pas progressif (idet est lent ; un
                 // fichier déclaré progressif mais entrelacé n'est plus signalé).
                 let idet = p.on("interlace") && v.field_order != "progressive";
-                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, ctl, &stats_m, idet));
+                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, win, ctl, &stats_m, idet, p.on("edit_warning")));
                 stats_m.done();
             }));
         }
@@ -383,7 +433,7 @@ fn run(
                     if ctl.stop_point() {
                         return;
                     }
-                    let r = audio::analyze_stream(tools, path, container, a, i, p, &ctx, ctl, &audio_m[i]);
+                    let r = audio::analyze_stream(tools, path, container, a, i, p, &wctx, win, ctl, &audio_m[i]);
                     audio_m[i].done();
                     audio_out.lock().unwrap().push((i, r));
                 }
@@ -398,7 +448,7 @@ fn run(
                             (*i == g.first || Some(*i) == g.second) && r.as_ref().is_ok_and(|r| r.channels.iter().any(|c| c.corrupted_samples > 0))
                         });
                         let g = &audio::Program { scrub: corrupted, ..g.clone() };
-                        let r = audio::analyze_program(tools, path, container, g, info.duration_s, p, &ctx, ctl, [&m[0], &m[1]]);
+                        let r = audio::analyze_program(tools, path, container, g, duration, p, &wctx, win, ctl, [&m[0], &m[1]]);
                         m[0].done();
                         m[1].done();
                         program_out.lock().unwrap().push((g.clone(), r));
@@ -408,13 +458,13 @@ fn run(
         }
         if let (Some(v), true) = (&video, need_stream) {
             hs.push(s.spawn(|| {
-                *stream_out.lock().unwrap() = Some(stream::analyze(tools, path, v, ctl, &stream_m));
+                *stream_out.lock().unwrap() = Some(stream::analyze(tools, path, v, win, ctl, &stream_m));
                 stream_m.done();
             }));
         }
         if let (Some(v), true, Some(rf)) = (&video, p.on("compare"), reference) {
             hs.push(s.spawn(|| {
-                *compare_out.lock().unwrap() = Some(compare::compare(tools, path, rf, v.width, v.height, p.v("compare.psnr"), &ctx, ctl));
+                *compare_out.lock().unwrap() = Some(compare::compare(tools, path, rf, v.width, v.height, p.v("compare.psnr"), &wctx, win, ctl));
             }));
         }
         while hs.iter().any(|h: &std::thread::ScopedJoinHandle<()>| !h.is_finished()) {
@@ -473,32 +523,28 @@ fn run(
             if r.frames == 0 {
                 events.push(ctx.whole("decode", Severity::Error, "No picture decoded", "the picture checks verified nothing"));
             }
-            let tr = temporal::analyze(&ta, base, start);
+            let tr = temporal::analyze(&ta, base, start + w0);
             report.shots = tr.shot_count;
             report.shot_list = tr.shots.clone();
             for e in tr.events {
-                // Un segment sombre est normal sur des rushes (plan de nuit) : seulement en Master.
-                if e.check == "temporal.dark_segment" && p.kind == ProfileKind::Rushes {
-                    continue;
-                }
                 if p.on(check_of(&e.check)) {
                     events.push(e);
                 }
             }
             if p.on("borders") {
-                events.extend(ba.finish(&ctx, r.frames as i64, Severity::Warning));
+                events.extend(ba.finish(&wctx, r.frames as i64, Severity::Warning));
             }
             report.sharpness = sa.score();
             report.detail_ratio = sa.detail_ratio();
             if sharpness::DUMP.load(std::sync::atomic::Ordering::Relaxed) {
-                report.sharpness_dump = Some(sa.dump_csv(&ctx));
+                report.sharpness_dump = Some(sa.dump_csv(&wctx));
             }
             if p.on("sharpness") {
                 let rules = sharpness::FocusRules { drop: p.v("sharpness.drop") / 100.0, min_s: p.v("sharpness.min_s"), global_min: p.v("sharpness.global_min") };
-                events.extend(sa.focus_events(&tr.shots, &ctx, &rules));
+                events.extend(sa.focus_events(&tr.shots, &wctx, &rules));
             }
             if let Some(samples) = face_out.lock().unwrap().take() {
-                events.extend(faces::events(&samples, &tr.shots, &ctx, face_every, p.v("faces.ratio") / 100.0, p.v("faces.min_s")));
+                events.extend(faces::events(&samples, &tr.shots, &wctx, face_every, p.v("faces.ratio") / 100.0, p.v("faces.min_s")));
             }
             if p.on("upscale") {
                 // Rapport « détail fin / détail moyen » ; mesuré : proxies d'origine 0,37 à 0,45 (dont
@@ -519,8 +565,13 @@ fn run(
     if let (Some(res), Some(v)) = (stats_out.into_inner().unwrap(), &video) {
         match res {
             Ok(frames) => {
-                let (ev, sum) = stats::detect(&frames, v, p, &ctx);
-                events.extend(ev);
+                let (ev, sum) = stats::detect(&frames, v, p, &wctx);
+                // Bandeau d'analyse : il couvre tout le plan où l'effet est posé, de sa première à
+                // sa dernière image. Un synthé (titre, bandeau d'info) entre et sort dans le plan :
+                // écarté. Sans découpage en plans (passe luminance absente), gardé.
+                let shots = &report.shot_list;
+                let whole_shot = |e: &Event| shots.is_empty() || shots.iter().any(|s| (e.start_frame - s.0).abs() <= 2 && (e.end_frame - s.1).abs() <= 2);
+                events.extend(ev.into_iter().filter(|e| e.label != "Editing software warning banner" || whole_shot(e)));
                 report.stats = Some(sum);
                 frame_stats = frames;
             }
@@ -567,17 +618,43 @@ fn run(
     } else if p.on("compare") && reference.is_none() {
         events.push(ctx.whole("compare", Severity::Info, "No source file chosen", "comparison skipped"));
     }
+    // Portion : images de la portion -> images du fichier (les TC sont déjà ceux du fichier).
+    if w0 > 0 {
+        for e in events.iter_mut().filter(|e| e.start_frame >= 0) {
+            e.start_frame += w0;
+            e.end_frame += w0;
+            for o in &mut e.occurrences {
+                o.0 += w0;
+                o.1 += w0;
+            }
+        }
+        for s in &mut report.shot_list {
+            s.0 += w0;
+            s.1 += w0;
+        }
+    }
+    if window.is_some() {
+        let last = w0 + (report.decoded_frames as i64).max(1) - 1;
+        report.part = Some(AnalysisRange { start: w0, end: last, tc_in: ctx.tc(w0), tc_out: ctx.tc(last) });
+    }
     if p.on("timecode") {
         events.extend(timecode_checks(&info, base, p.kind, &ctx));
     }
     if let Some(spec) = spec {
         let sf = video.as_ref().map(|v| (1u32 << (stats::measure_format(v).depth - 8)) as f64).unwrap_or(1.0);
-        let luma = |f: i64| analyzer.as_ref().and_then(|a| a.luma(f)).or_else(|| frame_stats.get(f as usize).map(|s| s.yavg / sf));
+        // Images du fichier -> images de la portion lue.
+        let luma = |f: i64| {
+            let f = f - w0;
+            if f < 0 {
+                return None;
+            }
+            analyzer.as_ref().and_then(|a| a.luma(f)).or_else(|| frame_stats.get(f as usize).map(|s| s.yavg / sf))
+        };
         let measured = crate::spec::Measured {
             video_mbps: report.stream.as_ref().map(|s| s.video_mbps_avg).filter(|m| *m > 0.0),
             active_height: report.stats.as_ref().and_then(|s| s.active_height),
             luma: &luma,
-            frames: report.decoded_frames.max(frame_stats.len() as u64) as i64,
+            frames: w0 + report.decoded_frames.max(frame_stats.len() as u64) as i64,
         };
         let ev = crate::spec::check(spec, &info, &measured, &ctx);
         report.spec = Some(SpecResult { name: spec.name.clone(), source: spec.source.clone(), compliant: !ev.iter().any(|e| e.severity == Severity::Error) });

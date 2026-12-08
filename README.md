@@ -18,8 +18,8 @@ Every check can be turned on or off, and tuned, before the analysis.
 | Group | Checks |
 |---|---|
 | File | decoding errors and truncated files, bitrate per second, I/P/B frame types, timecode consistency, duplicate files, delivery specification |
-| Motion | repeated frames, freezes, cadence (24 in 25, retimes), posterization, short black or dark inserts, flashes, dropped frames at regular intervals*, interlacing and field order (only for files not flagged as progressive) |
-| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, soft face*, upscaled picture* |
+| Motion | repeated frames, freezes, cadence (24 in 25, retimes), posterization, inserted black, white or uniform frames, dropped frames at regular intervals*, interlacing and field order (only for files not flagged as progressive) |
+| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, soft face*, upscaled picture*, editing software warnings left in the export* (Premiere Pro Warp Stabilizer / Morph Cut banner, red Media Offline screen; off by default) |
 | Audio | peaks, clipping, DC offset, silence and muted tracks, dropouts, stereo phase, true peak, loudness against a standard (integrated, short-term, LRA), test tone |
 | Reference | PSNR and SSIM against a source file |
 
@@ -44,9 +44,13 @@ Add clips with Browse (or Add folder, or drag and drop), then Analyze. Select a 
   with every issue at its timecode; click an issue, or anywhere inside its duration, to select
   it. The same zoom shortcuts and buttons work on the timeline when the pointer is over it;
 - **analysis range**: Range in and Range out (timeline, top right) set the part of the file that
-  counts, at the playhead, to leave out opening titles or end credits. Issues outside are left
-  out of the list, the verdict and the report; Full file brings them back. The range is kept
-  for each file. It is separate from IN and OUT, which only drive playback.
+  counts, at the playhead, to leave out opening titles or end credits, or to check one passage.
+  A file can be played and given a range before its first analysis: select it in the list. The
+  next analysis reads only that part (much faster on a long master); issues outside are left
+  out of the list, the verdict and the report. Full file brings them back, and the next
+  analysis reads the whole file again. After a partial analysis, "Part analysed" above the issues
+  reminds that nothing was checked outside. The range is kept for each file. It is separate
+  from IN and OUT, which only drive playback.
 
 Shortcuts: `Space` play / pause, `J` `K` `L` (reverse, pause, forward; press J or L again for
 ×2, ×4, ×8), `←` `→` frame by frame, `↑` `↓` previous / next issue, `I` `O` IN and OUT, `M` mute.
@@ -112,11 +116,14 @@ the folder already holds a report with that name, the new one is named `… 2`, 
 inspecto [--profile rushes|master | --preset preset.json] [--enable check] [--disable check]
          [--standard id] [--spec spec.json] [--set setting=value]
          [--format html,json,csv,pdf] [--reference source.mov] [--out folder]
-         [--no-thumbnails] [--dump-sharpness] <files or folders>
+         [--range in-out] [--no-thumbnails] [--dump-sharpness] <files or folders>
 inspecto --list-checks
 inspecto --list-settings
 inspecto --list-standards
 ```
+
+`--range` analyses only part of each file: source timecodes (`01:00:10:00-01:02:00:00`) or
+frame numbers from the first frame (`250-3000`), both included.
 
 `--dump-sharpness` also writes, for each file, the sharpness of every measured frame, area by
 area (CSV, numbers only, no picture): it helps tuning the focus checks on your own footage.
@@ -175,7 +182,9 @@ suggested the project. Since 0.6.0 the temporal detector follows his method v11.
 identical pair of frames only counts as a repeat when it stands out clearly from the
 neighbouring frames of the same shot, or when a regular pattern confirms it, so that slow
 natural motion is not reported. He validated it on a finished feature film and on a master with
-known defects.
+known defects. Since 0.6.1 inserted uniform frames follow his method v11.6: what counts is an
+abrupt interruption of the picture by one or a few uniform frames (render error, gap in the
+edit), not the black itself, so titles, credits and dark scenes are not reported.
 
 ## Licence
 

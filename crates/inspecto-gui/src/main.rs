@@ -97,8 +97,12 @@ pub struct App {
     collapsed: BTreeSet<&'static str>,
     open_settings: Option<&'static str>,
     ignored: BTreeMap<String, BTreeSet<String>>,
-    /// Zone d'analyse par fichier (chemin → zone) : les défauts hors zone ne comptent pas.
+    /// Zone d'analyse par fichier (chemin → zone) : seule cette portion est lue à l'analyse
+    /// suivante, et les défauts hors zone ne comptent pas.
     ranges: BTreeMap<String, AnalysisRange>,
+    /// Fichier sélectionné pas encore analysé, lu par ffprobe en arrière-plan : on peut le
+    /// regarder et choisir la zone d'analyse avant l'analyse.
+    preview: Arc<Mutex<Option<FileReport>>>,
     reference: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,
     control: Arc<Control>,
@@ -151,6 +155,7 @@ impl App {
             open_settings: None,
             ignored: saved.ignored,
             ranges: saved.ranges,
+            preview: Arc::new(Mutex::new(None)),
             reference: None,
             shared: Arc::new(Mutex::new(shared)),
             control: Arc::new(Control::new()),
@@ -205,7 +210,29 @@ impl App {
             self.shot_thumbs = None;
             self.timeline = TimelineState::default();
             self.view = viewer::View::default();
+            *self.preview.lock().unwrap() = None;
+            self.load_preview();
         }
+    }
+
+    /// Lit le fichier sélectionné avec ffprobe (en arrière-plan) s'il n'a pas encore de rapport.
+    fn load_preview(&mut self) {
+        let (Some(i), Some(tools)) = (self.selected, self.tools.clone()) else { return };
+        let Some(f) = self.files.get(i).cloned() else { return };
+        if self.shared.lock().unwrap().reports.get(i).is_some_and(|r| r.is_some()) {
+            return;
+        }
+        let (slot, kind) = (self.preview.clone(), self.profile.kind);
+        std::thread::spawn(move || {
+            if let Ok(r) = FileReport::probed(&tools, &f, kind) {
+                *slot.lock().unwrap() = Some(r);
+            }
+        });
+    }
+
+    /// Le fichier sélectionné n'a pas de rapport (aperçu avant l'analyse).
+    fn is_preview(&self) -> bool {
+        self.selected.is_some_and(|i| !self.shared.lock().unwrap().reports.get(i).is_some_and(|r| r.is_some()))
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -261,7 +288,9 @@ impl App {
                     sh.lock().unwrap().progress = p;
                     c2.request_repaint();
                 };
-                let mut r = analyze::analyze_file(&tools, f, &profile, reference.as_deref(), &progress, &control);
+                // Zone d'analyse retenue pour ce fichier : seule cette portion est lue.
+                let part = ranges.get(&inspecto_core::tools::absolute(f).display().to_string()).map(|z| (z.start, z.end));
+                let mut r = analyze::analyze_part(&tools, f, &profile, reference.as_deref(), part, &progress, &control);
                 if control.cancelled() {
                     break;
                 }
@@ -338,7 +367,18 @@ impl App {
     /// Rapport du fichier sélectionné.
     fn current_report(&self) -> Option<FileReport> {
         let i = self.selected?;
-        self.shared.lock().unwrap().reports.get(i).cloned().flatten()
+        if let Some(r) = self.shared.lock().unwrap().reports.get(i).cloned().flatten() {
+            return Some(r);
+        }
+        // Aperçu : seulement celui du fichier sélectionné (la lecture a pu finir après un
+        // changement de sélection).
+        let want = inspecto_core::tools::absolute(self.files.get(i)?);
+        let mut p = self.preview.lock().unwrap().clone()?;
+        if Path::new(&p.path) != want {
+            return None;
+        }
+        p.set_range(self.ranges.get(&p.path).cloned());
+        Some(p)
     }
 
     /// Crée le lecteur du fichier sélectionné quand son rapport est disponible.
@@ -387,7 +427,16 @@ impl App {
     fn set_range(&mut self, range: Option<AnalysisRange>) {
         let Some(f) = self.selected else { return };
         let mut s = self.shared.lock().unwrap();
-        let Some(Some(r)) = s.reports.get_mut(f) else { return };
+        let Some(Some(r)) = s.reports.get_mut(f) else {
+            // Avant l'analyse : la zone est retenue pour l'analyse à venir.
+            if let Some(p) = self.preview.lock().unwrap().as_ref() {
+                match range {
+                    Some(z) => self.ranges.insert(p.path.clone(), z),
+                    None => self.ranges.remove(&p.path),
+                };
+            }
+            return;
+        };
         match &range {
             Some(z) => {
                 self.ranges.insert(r.path.clone(), z.clone());
@@ -688,6 +737,10 @@ impl eframe::App for App {
         }
 
         let report = self.current_report();
+        // Aperçu en cours de lecture par ffprobe : on repasse jusqu'à ce qu'il arrive.
+        if report.is_none() && self.selected.is_some() && self.tools.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if let Some(r) = &report {
             self.ensure_player(&ctx, r);
             self.shortcuts(&ctx, r);
@@ -1223,6 +1276,7 @@ impl App {
                 ui.label(RichText::new(t(lang, "Not yet analyzed")).color(TEXT3));
                 return;
             };
+            let preview = self.is_preview();
             if let Some(e) = &r.error {
                 ui.label(RichText::new(e).color(RED));
             }
@@ -1243,7 +1297,15 @@ impl App {
                     }
                     ui.vertical(|ui| {
                         ui.set_height(top_h);
-                        self.issues_list(ui, r);
+                        if preview {
+                            section(ui, t(lang, "Issues"));
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t(lang, "Not yet analyzed")).color(TEXT3));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(t(lang, "To analyse only part of the file, set Range in and Range out on the timeline first.")).size(11.5).color(TEXT3));
+                        } else {
+                            self.issues_list(ui, r);
+                        }
                     });
                 });
             });
@@ -1268,6 +1330,14 @@ impl App {
                 ui.label(RichText::new(format!("{shown_n} / {total}")).font(mono(11.0)).color(TEXT3));
             });
         });
+        // Analyse d'une portion : rien n'a été vérifié en dehors.
+        if let Some(z) = &r.part {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{} {} – {}", t(lang, "Part analysed:"), z.tc_in, z.tc_out)).font(mono(11.0)).color(ORANGE));
+            if r.range.as_ref().is_none_or(|g| g.start < z.start || g.end > z.end) {
+                ui.label(RichText::new(t(lang, "The range goes beyond it: run the analysis again to check the rest.")).size(11.5).color(TEXT3));
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);

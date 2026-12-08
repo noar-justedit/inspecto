@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.0 (2026-12-08)
+
+Editing software warnings left in the export, and inserted frames no longer experimental.
+
+Changed
+- White and uniform-tone frame insertions are no longer marked experimental (Manuel López: thresholds kept as they are, to refine later if needed; the warnings are meant for manual review anyway).
+
+Added
+- "Editing software warnings" (experimental, off by default, Picture group): the Premiere Pro Warp Stabilizer or Morph Cut analysis banner left in the export (a saturated band of one colour across the whole width, in the middle of the picture) and the red Media Offline screen of Premiere Pro or Resolve (a still picture almost entirely in one red hue), reported as errors. A banner must cover a whole shot, from its first to its last frame, and sit between 40 and 60 % of the height: a caption or title band that comes in and goes out within the shot is not reported. Measured on the quarter-size colour copy already made by the measurement pass: no extra decoding. Tuned on two real Premiere Pro exports (UHD, "Click Analyze to begin." and Media Offline between two shots). The grey Media Composer screen is not covered.
+
+
+## 0.6.1 (2026-12-08)
+
+Inserted frames (Manuel López's method v11.6) and analysis of part of a file.
+
+Changed
+- Inserted uniform frames replace the black checks. One to ten black frames, or one or two near-black, white or uniform frames, that abruptly interrupt the picture on both sides (render error, gap left in the edit or the conform) are reported as warnings: "Black frame insertion", "White frame insertion", "Uniform-tone frame insertion". White and other tones are experimental (thresholds still provisional according to Manuel). Measured on the same 256-pixel grey image, no extra decoding.
+- No more "Black / near-black" sections and no more isolated flash alerts: titles and credits over black, fades and dark scenes no longer raise anything. A filmed flash keeps grain and structure, so it is not a uniform frame.
+- A repeated frame inside an inserted uniform frame (source frame included) is no longer reported separately.
+
+Added
+- Analysis of part of a file: a file can be played before its first analysis, and Range in / Range out set the part to read. The analysis then reads only that part (picture, measurements, audio, bitrate, comparison with the source); issues keep the frame numbers and timecodes of the whole file. "Part analysed" is shown above the issues and in the HTML and JSON reports. Full file goes back to the whole file.
+- Command line: `--range <in>-<out>`, as source timecodes or frame numbers.
+
+Note
+- A range set in an earlier version now also limits the next analysis to that part.
+
+
 ## 0.6.0 (2026-12-08)
 
 New temporal detector, based on Manuel López's method v11.4, which he validated on a finished feature film and on a master with known defects.

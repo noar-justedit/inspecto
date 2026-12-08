@@ -72,12 +72,46 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 /// MOV/MP4 (FFmpeg refuse de démarrer si on la passe pour un autre conteneur).
 /// `-noautorotate` : l'analyse lit l'image telle qu'elle est codée, sans appliquer la rotation
 /// d'affichage, pour que largeur et hauteur soient celles annoncées par ffprobe.
-pub fn input_opts(container: &str) -> Vec<&'static str> {
-    let mut v = vec!["-hide_banner", "-nostdin", "-v", "error", "-noautorotate"];
+pub fn input_opts(container: &str, window: Option<&Window>) -> Vec<String> {
+    let mut v: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-noautorotate"].map(String::from).to_vec();
     if container.contains("mov") || container.contains("mp4") {
-        v.extend(["-ignore_chapters", "1"]);
+        v.extend(["-ignore_chapters", "1"].map(String::from));
+    }
+    if let Some(w) = window {
+        v.extend(w.args());
     }
     v
+}
+
+/// Portion d'un fichier à lire : de l'image `start` à l'image `end` comprises (relatives au début
+/// du fichier), à la cadence `rate`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    pub start: i64,
+    pub end: i64,
+    pub rate: f64,
+}
+
+impl Window {
+    pub fn frames(&self) -> i64 {
+        self.end - self.start + 1
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.frames() as f64 / self.rate
+    }
+
+    /// Début de la lecture, en secondes : un quart d'image avant l'image `start`, pour que
+    /// l'arrondi des horodatages ne la fasse pas sauter (même règle que le lecteur).
+    pub fn start_s(&self) -> f64 {
+        (self.start as f64 - 0.25).max(0.0) / self.rate
+    }
+
+    /// Options de lecture (avant `-i`) : `-ss` et `-t`. FFmpeg décode depuis l'image clé
+    /// précédente et ne rend qu'à partir de `-ss` : la première image rendue est bien `start`.
+    pub fn args(&self) -> [String; 4] {
+        ["-ss".into(), format!("{:.6}", self.start_s()), "-t".into(), format!("{:.6}", (self.end as f64 + 0.75) / self.rate - self.start_s())]
+    }
 }
 
 /// Chemin absolu d'un fichier. Certaines passes changent de dossier de travail : un chemin

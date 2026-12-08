@@ -62,8 +62,12 @@ fn bitrate(packets: impl Iterator<Item = (f64, f64, bool)>, frame_s: f64) -> (Ve
 
 /// Lance ffprobe et appelle `on_line` pour chaque ligne de sa sortie. Le processus est tué si
 /// l'analyse est arrêtée.
-fn probe_lines(tools: &Tools, path: &Path, stream: u32, entries: &str, ctl: &Control, mut on_line: impl FnMut(&str)) -> anyhow::Result<()> {
+fn probe_lines(tools: &Tools, path: &Path, stream: u32, entries: &str, window: Option<&crate::tools::Window>, ctl: &Control, mut on_line: impl FnMut(&str)) -> anyhow::Result<()> {
+    // Portion : lecture limitée par `-read_intervals` (départ calé sur l'image clé précédente,
+    // horodatages du fichier : approché pour un fichier qui ne commence pas à 0).
+    let interval = window.map(|w| format!("{:.6}%+{:.6}", w.start_s(), w.seconds()));
     let mut child = crate::tools::command(&tools.ffprobe)
+        .args(interval.iter().flat_map(|i| ["-read_intervals", i.as_str()]))
         .args(["-v", "error", "-select_streams", &stream.to_string(), "-show_entries", entries, "-of", "csv=p=0", "-i"])
         .arg(path)
         .stdout(Stdio::piped())
@@ -85,17 +89,18 @@ fn probe_lines(tools: &Tools, path: &Path, stream: u32, entries: &str, ctl: &Con
     Ok(())
 }
 
-pub fn analyze(tools: &Tools, path: &Path, v: &VideoStream, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<StreamInfo> {
+pub fn analyze(tools: &Tools, path: &Path, v: &VideoStream, window: Option<&crate::tools::Window>, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<StreamInfo> {
     let mut packets = Vec::new();
     let mut last_t = 0f64;
-    probe_lines(tools, path, v.index, "packet=pts_time,dts_time,size,flags", ctl, |line| {
+    let mut first_t = None;
+    probe_lines(tools, path, v.index, "packet=pts_time,dts_time,size,flags", window, ctl, |line| {
         let f: Vec<&str> = line.split(',').collect();
         if f.len() < 3 {
             return;
         }
         let t = f[0].parse::<f64>().or_else(|_| f[1].parse::<f64>()).unwrap_or(last_t);
         last_t = t;
-        meter.at(t);
+        meter.at(t - *first_t.get_or_insert(t));
         packets.push((t, f[2].parse().unwrap_or(0.0), f.get(3).is_some_and(|x| x.contains('K'))));
     })?;
     let frame_s = if v.frame_rate > 0.0 { 1.0 / v.frame_rate } else { 0.04 };
@@ -113,7 +118,7 @@ pub fn analyze(tools: &Tools, path: &Path, v: &VideoStream, ctl: &Control, meter
         }
         // Les types P/B demandent un décodage : seulement pour les codecs à GOP.
         let (mut i, mut p, mut b) = (0u64, 0u64, 0u64);
-        probe_lines(tools, path, v.index, "frame=pict_type", ctl, |l| match l.trim().chars().next() {
+        probe_lines(tools, path, v.index, "frame=pict_type", window, ctl, |l| match l.trim().chars().next() {
             Some('I') => i += 1,
             Some('P') => p += 1,
             Some('B') => b += 1,

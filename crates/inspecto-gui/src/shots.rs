@@ -72,7 +72,7 @@ fn grab(tools: &Tools, path: &Path, container: &str, video_index: u32, t: f64, s
     let vf = format!("scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease,pad={THUMB_W}:{THUMB_H}:(ow-iw)/2:(oh-ih)/2,format=rgba");
     let mut child = inspecto_core::tools::command(&tools.ffmpeg)
         .args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &format!("{t:.3}")])
-        .args(inspecto_core::tools::input_opts(container))
+        .args(inspecto_core::tools::input_opts(container, None))
         .arg("-i")
         .arg(inspecto_core::tools::absolute(path))
         .args(["-map", &format!("0:{video_index}"), "-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "pipe:1"])

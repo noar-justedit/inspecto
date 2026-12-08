@@ -38,6 +38,15 @@ pub struct FrameStats {
     pub field: char,
     pub gamut_over: f64,
     pub gamut_under: f64,
+    /// Bandeau de couleur sur toute la largeur au milieu de l'image (message d'analyse de Premiere
+    /// resté dans l'export) : première et dernière ligne sur l'image réduite au quart, hauteur de
+    /// cette image, teinte en degrés.
+    pub banner: Option<(u16, u16, u16, f32)>,
+    /// Image presque entièrement d'une seule teinte saturée (écran « Media Offline ») : part des
+    /// pixels de cette teinte, teinte en degrés.
+    pub screen: Option<(f32, f32)>,
+    /// Image identique à la précédente (image réduite au quart, écart moyen < 0,2 %).
+    pub still: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -129,10 +138,117 @@ fn gamut(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> (f64, f64)
     (over as f64 / n as f64, under as f64 / n as f64)
 }
 
+/// Bandeau d'avertissement incrusté par un logiciel de montage (Premiere Pro : Warp Stabilizer
+/// « Click Analyze to begin. », « Analyzing in background », Morph Cut) : une bande de couleur
+/// saturée et d'une seule teinte, sur toute la largeur, haute de 3 à 10 % de l'image, centrée
+/// entre 40 et 60 % de la hauteur, sur tout un plan (filtré dans `analyze.rs`). Mesuré sur un export UHD de Noar (Premiere, 8 déc. 2026) : bleu
+/// RVB ≈ (25, 70, 220), lignes 991 à 1120 sur 2160 (46 à 52 %), légèrement transparent (l'image
+/// passe un peu au travers), texte blanc au centre sur 11 % de la largeur.
+fn banner(buf: &[u8], w: usize, h: usize, full_range: bool, kr: f64, kb: f64) -> Option<(u16, u16, u16, f32)> {
+    let n = w * h;
+    let kg = 1.0 - kr - kb;
+    let rd = |plane: usize, i: usize| {
+        let o = (plane * n + i) * 2;
+        u16::from_le_bytes([buf[o], buf[o + 1]]) as f64 / 65535.0
+    };
+    // Lignes mesurées : le milieu de l'image (bandeau entre 25 et 75 %) et une marge au-dessus et
+    // au-dessous pour vérifier que la bande se détache de l'image.
+    let (lo, hi) = (h * 25 / 100, h * 75 / 100);
+    // Par ligne : part de pixels saturés, et teinte moyenne (vecteur unitaire) de ces pixels.
+    let mut ok = vec![false; h];
+    // Somme des vecteurs de teinte des pixels saturés de chaque ligne.
+    let mut vec_sum = vec![(0.0f64, 0.0f64); h];
+    let mut hue = vec![0.0f64; h];
+    for y in h * 10 / 100..h * 90 / 100 {
+        let (mut sat, mut cx, mut cy) = (0usize, 0.0f64, 0.0f64);
+        for x in 0..w {
+            let i = y * w + x;
+            let (yy, u, v) = (rd(0, i), rd(1, i), rd(2, i));
+            let (yy, cb, cr) = if full_range { (yy, u - 0.5, v - 0.5) } else { ((yy * 255.0 - 16.0) / 219.0, (u * 255.0 - 128.0) / 224.0, (v * 255.0 - 128.0) / 224.0) };
+            let r = yy + 2.0 * (1.0 - kr) * cr;
+            let b = yy + 2.0 * (1.0 - kb) * cb;
+            let g = (yy - kr * r - kb * b) / kg;
+            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+            if mx >= 0.35 && mx - mn >= 0.35 {
+                sat += 1;
+                // Teinte (TSV), en radians.
+                let d = mx - mn;
+                let hdeg = if mx == r { 60.0 * ((g - b) / d).rem_euclid(6.0) } else if mx == g { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) };
+                let a = hdeg.to_radians();
+                cx += a.cos();
+                cy += a.sin();
+            }
+        }
+        vec_sum[y] = (cx, cy);
+        if sat as f64 >= 0.8 * w as f64 && (cx * cx + cy * cy).sqrt() >= 0.9 * sat as f64 {
+            ok[y] = true;
+            hue[y] = cy.atan2(cx).to_degrees().rem_euclid(360.0);
+        }
+    }
+    let mut y = lo;
+    while y < hi {
+        if !ok[y] {
+            y += 1;
+            continue;
+        }
+        let a = y;
+        while y < hi && ok[y] && (hue[y] - hue[a]).abs().min(360.0 - (hue[y] - hue[a]).abs()) <= 20.0 {
+            y += 1;
+        }
+        let (len, mid) = (y - a, (a + y) as f64 / 2.0 / h as f64);
+        // La bande se détache : au-dessus et au-dessous, sur sa hauteur, moins de la moitié de
+        // l'image a sa teinte (un écran uni entier, Media Offline par exemple, n'est pas un bandeau).
+        let (hc, hs) = (hue[a].to_radians().cos(), hue[a].to_radians().sin());
+        let around = |r: std::ops::Range<usize>| r.clone().map(|i| (vec_sum[i].0 * hc + vec_sum[i].1 * hs) / w as f64).sum::<f64>() / r.len().max(1) as f64;
+        let clear = around(a.saturating_sub(len)..a) < 0.5 && around(y..(y + len).min(h)) < 0.5;
+        if clear && len * 100 >= h * 3 && len * 100 <= h * 10 && (0.40..=0.60).contains(&mid) {
+            return Some((a as u16, (y - 1) as u16, h as u16, hue[a] as f32));
+        }
+    }
+    None
+}
+
+/// Mesures d'une image pour les avertissements du logiciel de montage : bandeau, écran uni, image
+/// identique à la précédente.
+type WarnSample = (Option<(u16, u16, u16, f32)>, Option<(f32, f32)>, bool);
+
+/// Écran généré par un logiciel de montage à la place d'un média manquant (Premiere Pro : fond
+/// rouge en dégradé vertical, texte « Media offline » en plusieurs langues ; Resolve : fond
+/// bordeaux, triangle et texte rouges) : au moins 70 % des pixels ont la même teinte saturée
+/// (saturation TSV ≥ 0,5, valeur ≥ 0,12, à 15° près). Mesuré sur un export UHD de Noar (Premiere,
+/// 8 déc. 2026) : rouge RVB (226, 74, 76) en haut à (100, 34, 41) en bas, image fixe. Un écran
+/// gris neutre (Media Composer) n'est pas couvert.
+fn screen(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> Option<(f32, f32)> {
+    let kg = 1.0 - kr - kb;
+    let rd = |plane: usize, i: usize| {
+        let o = (plane * n + i) * 2;
+        u16::from_le_bytes([buf[o], buf[o + 1]]) as f64 / 65535.0
+    };
+    let mut bins = [0usize; 72];
+    for i in 0..n {
+        let (yy, u, v) = (rd(0, i), rd(1, i), rd(2, i));
+        let (yy, cb, cr) = if full_range { (yy, u - 0.5, v - 0.5) } else { ((yy * 255.0 - 16.0) / 219.0, (u * 255.0 - 128.0) / 224.0, (v * 255.0 - 128.0) / 224.0) };
+        let r = yy + 2.0 * (1.0 - kr) * cr;
+        let b = yy + 2.0 * (1.0 - kb) * cb;
+        let g = (yy - kr * r - kb * b) / kg;
+        let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+        if mx >= 0.12 && (mx - mn) >= 0.5 * mx {
+            let d = mx - mn;
+            let h = if mx == r { 60.0 * ((g - b) / d).rem_euclid(6.0) } else if mx == g { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) };
+            bins[((h / 5.0) as usize).min(71)] += 1;
+        }
+    }
+    // Teinte dominante : la fenêtre de 30° (6 cases de 5°) la plus remplie, en boucle.
+    let (best, count) = (0..72).map(|k| (k, (0..6).map(|j| bins[(k + j) % 72]).sum::<usize>())).max_by_key(|x| x.1)?;
+    let frac = count as f64 / n.max(1) as f64;
+    (frac >= 0.7).then(|| (frac as f32, ((best as f32 * 5.0 + 15.0) % 360.0)))
+}
+
 /// Lance la passe et renvoie une mesure par image. Une passe qui échoue est une erreur :
 /// elle ne doit jamais passer pour « aucun défaut ». `idet` : détection d'entrelacement (lente,
 /// environ 5 fois la durée de la passe sur un long métrage).
-pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl: &Control, meter: &crate::control::Meter, idet: bool) -> anyhow::Result<Vec<FrameStats>> {
+#[allow(clippy::too_many_arguments)]
+pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, window: Option<&crate::tools::Window>, ctl: &Control, meter: &crate::control::Meter, idet: bool, screens: bool) -> anyhow::Result<Vec<FrameStats>> {
     anyhow::ensure!(v.width > 0 && v.height > 0, "video stream without dimensions");
     let tmp = crate::tools::TempDir::new("stats")?;
     let mf = measure_format(v);
@@ -152,7 +268,7 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl
     );
     let mut child = crate::tools::command(&tools.ffmpeg)
         .current_dir(&tmp.0)
-        .args(crate::tools::input_opts(container))
+        .args(crate::tools::input_opts(container, window))
         .arg("-i")
         .arg(crate::tools::absolute(path))
         .args(["-filter_complex", &graph, "-map", "[ao]", "-map", "[ro]", "-map", "[co]", "-f", "null", "-", "-map", "[bo]"])
@@ -165,6 +281,9 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl
     let n = w4 * h4;
     let mut buf = vec![0u8; n * 3 * 2];
     let mut gam = Vec::new();
+    // Écrans d'avertissement (contrôle optionnel) : bandeau, écran uni, image fixe.
+    let mut warn: Vec<WarnSample> = Vec::new();
+    let mut prev_y: Vec<u8> = Vec::new();
     let mut out = child.stdout.take().unwrap();
     let mut failure = None;
     loop {
@@ -174,6 +293,16 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl
         match out.read_exact(&mut buf) {
             Ok(()) => {
                 gam.push(gamut(&buf, n, mf.full_range, mf.kr, mf.kb));
+                if screens {
+                    let y = &buf[..n * 2];
+                    let still = prev_y.len() == y.len() && {
+                        let d: u64 = y.chunks_exact(2).zip(prev_y.chunks_exact(2)).map(|(a, b)| (u16::from_le_bytes([a[0], a[1]]) as i64 - u16::from_le_bytes([b[0], b[1]]) as i64).unsigned_abs()).sum();
+                        (d as f64 / n as f64) < 0.002 * 65535.0
+                    };
+                    prev_y.clear();
+                    prev_y.extend_from_slice(y);
+                    warn.push((banner(&buf, w4, h4, mf.full_range, mf.kr, mf.kb), screen(&buf, n, mf.full_range, mf.kr, mf.kb), still));
+                }
                 if v.frame_rate > 0.0 {
                     meter.at(gam.len() as f64 / v.frame_rate);
                 }
@@ -206,6 +335,9 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl
     for (f, g) in frames.iter_mut().zip(gam) {
         f.gamut_over = g.0;
         f.gamut_under = g.1;
+    }
+    for (f, w) in frames.iter_mut().zip(warn) {
+        (f.banner, f.screen, f.still) = w;
     }
     let read_bbox = |name: &str, lo: &str, hi: &str| match std::fs::File::open(tmp.0.join(name)) {
         Ok(f) => parse_bbox(std::io::BufReader::new(f).lines().map_while(Result::ok), lo, hi),
@@ -355,6 +487,49 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
     let n = stats.len();
     let y = |s: &FrameStats| (s.ymin / sf, s.ylow / sf, s.yavg / sf, s.yhigh / sf, s.ymax / sf);
 
+    if p.on("edit_warning") {
+        // Bandeau à la même place pendant au moins 3 images (il reste tout le plan).
+        let hits: Vec<i64> = (0..n).filter(|&i| stats[i].banner.is_some()).map(|i| i as i64).collect();
+        for (a, b) in runs(&hits, 1) {
+            if b - a + 1 < 3 {
+                continue;
+            }
+            let (y1, y2, h, hue) = stats[a as usize].banner.unwrap();
+            let colour = match hue {
+                x if (190.0..=270.0).contains(&x) => "blue",
+                x if (15.0..=50.0).contains(&x) => "orange",
+                x if !(15.0..=330.0).contains(&x) => "red",
+                _ => "coloured",
+            };
+            let detail = format!(
+                "{colour} band across the whole width, {:.0} to {:.0} % of the height, {} frames: analysis message of the editing software (Premiere Pro Warp Stabilizer or Morph Cut) left in the export?",
+                y1 as f64 / h as f64 * 100.0,
+                (y2 as f64 + 1.0) / h as f64 * 100.0,
+                b - a + 1
+            );
+            ev.push(ctx.event("edit_warning", Severity::Error, a, b, "Editing software warning banner", detail).experimental());
+        }
+        // Écran uni d'une teinte, fixe : au moins 3 images, toutes identiques à la précédente
+        // (sauf la première).
+        let hits: Vec<i64> = (0..n).filter(|&i| stats[i].screen.is_some()).map(|i| i as i64).collect();
+        for (a, b) in runs(&hits, 0) {
+            let still = ((a + 1)..=b).all(|i| stats[i as usize].still);
+            if b - a + 1 < 3 || !still {
+                continue;
+            }
+            let (frac, hue) = stats[a as usize].screen.unwrap();
+            // Rouge seulement (Premiere Pro, Resolve) : un carton d'une autre couleur est un choix.
+            if (20.0..=340.0).contains(&hue) {
+                continue;
+            }
+            let detail = format!(
+                "{} frames, {:.0} % of the picture in one red hue, no motion: placeholder of the editing software for a missing clip (Premiere Pro, Resolve)?",
+                b - a + 1,
+                frac * 100.0
+            );
+            ev.push(ctx.event("edit_warning", Severity::Error, a, b, "Media offline screen", detail).experimental());
+        }
+    }
     // Ajoute un événement par plage continue d'images qui vérifient `cond`.
     let mut emit = |id: &str, sev: Severity, min: i64, cond: &dyn Fn(&FrameStats) -> bool, label: &str, detail: &dyn Fn(&[FrameStats]) -> String| {
         let hits: Vec<i64> = (0..n).filter(|&i| cond(&stats[i])).map(|i| i as i64).collect();

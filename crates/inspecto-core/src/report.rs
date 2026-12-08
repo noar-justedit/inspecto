@@ -297,6 +297,9 @@ pub fn to_html(reports: &[FileReport]) -> String {
             if let Some(c) = &r.compare {
                 kv("vs source", format!("PSNR {:.1} dB (min {:.1}), SSIM {:.4}", c.psnr_y_avg, c.psnr_y_min, c.ssim_avg));
             }
+            if let Some(z) = &r.part {
+                kv("Part analysed", format!("{} to {} (nothing checked outside)", z.tc_in, z.tc_out));
+            }
             if let Some(z) = &r.range {
                 kv("Analysis range", format!("{} to {} (issues outside left out)", z.tc_in, z.tc_out));
             }

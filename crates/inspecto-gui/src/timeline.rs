@@ -136,15 +136,15 @@ pub fn show(
             }
             // Zone d'analyse (indépendante de IN / OUT de lecture). De droite à gauche.
             ui.add_space(12.0);
-            if range.is_some() && text_button(ui, t(lang, "Full file"), t(lang, "Count the issues of the whole file again"), Vec2::new(label_width(t(lang, "Full file")), 28.0), false) {
+            if range.is_some() && text_button(ui, t(lang, "Full file"), t(lang, "Count the issues of the whole file again; the next analysis reads the whole file"), Vec2::new(label_width(t(lang, "Full file")), 28.0), false) {
                 actions.push(Action::RangeClear);
             }
             // Allumé quand ce bout de la zone est posé (pas au début ou à la fin du fichier).
             let (in_set, out_set) = range.map(|(a, b)| (a > 0, b < total - 1)).unwrap_or((false, false));
-            if text_button(ui, t(lang, "Range out"), t(lang, "End of the analysis range at the playhead: issues after it are left out"), Vec2::new(label_width(t(lang, "Range out")), 28.0), out_set) {
+            if text_button(ui, t(lang, "Range out"), t(lang, "End of the analysis range at the playhead: the next analysis stops here, issues after it are left out"), Vec2::new(label_width(t(lang, "Range out")), 28.0), out_set) {
                 actions.push(Action::RangeOut);
             }
-            if text_button(ui, t(lang, "Range in"), t(lang, "Start of the analysis range at the playhead: issues before it are left out"), Vec2::new(label_width(t(lang, "Range in")), 28.0), in_set) {
+            if text_button(ui, t(lang, "Range in"), t(lang, "Start of the analysis range at the playhead: the next analysis starts here, issues before it are left out"), Vec2::new(label_width(t(lang, "Range in")), 28.0), in_set) {
                 actions.push(Action::RangeIn);
             }
         });
@@ -334,8 +334,9 @@ pub fn show(
         for c in 0..cols {
             let fa = st.offset + span * c as f64 / cols as f64;
             let fb = st.offset + span * (c + 1) as f64 / cols as f64;
-            let wa = ((fa / ctx.rate) / w.window_s) as usize;
-            let wb = (((fb / ctx.rate) / w.window_s) as usize).max(wa + 1).min(peaks.len());
+            // Avant la portion analysée : pas de forme d'onde.
+            let Some(wa) = w.window_at(fa / ctx.rate) else { continue };
+            let wb = w.window_at(fb / ctx.rate).unwrap_or(0).max(wa + 1).min(peaks.len());
             if wa >= peaks.len() {
                 break;
             }

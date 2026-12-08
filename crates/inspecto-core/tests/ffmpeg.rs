@@ -2,7 +2,7 @@
 //! et vérifie ce que l'analyse en dit. Sans FFmpeg dans le PATH (ou INSPECTO_FFMPEG_DIR), les
 //! tests sont sautés avec un message.
 
-use inspecto_core::analyze::{analyze_file, FileReport, Verdict};
+use inspecto_core::analyze::{analyze_file, analyze_part, FileReport, Verdict};
 use inspecto_core::control::Control;
 use inspecto_core::event::Severity;
 use inspecto_core::profile::{Profile, ProfileKind};
@@ -103,7 +103,7 @@ fn chemin_relatif() {
 fn video_sans_dimensions() {
     let Some(t) = tools() else { return };
     let v = inspecto_core::probe::VideoStream::default();
-    let r = inspecto_core::frames::for_each_gray_frame(&t, Path::new("x.mov"), "mov", &v, &Control::new(), |_, _| {});
+    let r = inspecto_core::frames::for_each_gray_frame(&t, Path::new("x.mov"), "mov", &v, None, &Control::new(), |_, _| {});
     assert!(r.is_err());
     // Début d'un flux TS : ffprobe y voit une vidéo sans taille, ou rien du tout.
     let dir = TempDir::new("it").unwrap();
@@ -257,6 +257,32 @@ fn arret_sur_image_de_bout_en_bout() {
     assert_eq!(e.check, "temporal.hold");
     assert_eq!(e.severity, inspecto_core::event::Severity::Warning);
     assert_eq!((e.start_frame, e.end_frame), (50, 68), "{e:?}");
+
+    // Portion : le même arrêt, aux mêmes images et au même TC que sur le fichier entier ; rien
+    // si la portion commence après lui.
+    let part = analyze_part(&t, &f, &master(), None, Some((30, 90)), &|_| {}, &Control::new());
+    let held: Vec<_> = part.events.iter().filter(|x| x.check.starts_with("temporal.")).collect();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!((held[0].start_frame, held[0].end_frame, &held[0].tc_in), (50, 68, &e.tc_in));
+    assert_eq!(part.decoded_frames, 61);
+    assert_eq!(part.part.as_ref().map(|z| (z.start, z.end)), Some((30, 90)));
+    assert_eq!(part.total_frames(), r.total_frames());
+    let after = analyze_part(&t, &f, &master(), None, Some((75, 110)), &|_| {}, &Control::new());
+    assert!(!after.events.iter().any(|x| x.check.starts_with("temporal.")), "{:?}", labels(&after));
+}
+
+/// Une image noire insérée au milieu d'un plan est signalée, une ouverture au noir (fondu) non.
+#[test]
+fn image_noire_inseree_de_bout_en_bout() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let vf = "testsrc2=s=1280x720:r=25:d=4,fade=in:st=0:d=1,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='eq(n,60)',format=yuv420p";
+    let f = make(&t, &dir, "noir.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1"]);
+    let r = run(&t, &f, &master());
+    let ins: Vec<_> = r.events.iter().filter(|e| e.check == "temporal.single_frame").collect();
+    assert_eq!(ins.len(), 1, "{:?}", labels(&r));
+    assert_eq!((ins[0].start_frame, ins[0].end_frame, ins[0].label.as_str()), (60, 60, "Black frame insertion"));
+    assert!(!ins[0].experimental);
 }
 
 /// Zone non noire image par image en 1080p, après une amorce noire : les barres sont lues sur la
@@ -268,7 +294,7 @@ fn zone_active_apres_amorce_noire() {
     let vf = "testsrc2=s=1920x1080:r=25:d=1,drawbox=x=0:y=0:w=iw:h=100:color=0x1c1c1c:t=fill,drawbox=x=0:y=960:w=iw:h=120:color=black:t=fill,format=yuv420p,lutyuv=y='if(between(val,26,30),28,val)',fade=in:st=0:d=0.4:color=black";
     let f = make(&t, &dir, "am.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1", "-color_range", "tv"]);
     let m = inspecto_core::probe::probe(&t, &f).unwrap();
-    let st = inspecto_core::stats::measure(&t, &f, &m.container, &m.video[0], &Control::new(), &inspecto_core::control::Meter::new(1.0), false).unwrap();
+    let st = inspecto_core::stats::measure(&t, &f, &m.container, &m.video[0], None, &Control::new(), &inspecto_core::control::Meter::new(1.0), false, false).unwrap();
     assert_eq!(st.len(), 25);
     assert!(st[0].crop.is_none(), "{:?}", st[0].crop);
     // Fin du fondu : barre du bas de 120 px, le bord sombre du haut compte comme image.
@@ -352,4 +378,33 @@ fn echantillons_corrompus() {
     assert!(c.peak_dbfs < -10.0 && c.peak_dbfs > -11.0, "crête {}", c.peak_dbfs);
     let l = &r.loudness[0];
     assert!(l.true_peak_dbtp < -9.0, "true peak {}", l.true_peak_dbtp);
+}
+
+/// Avertissements du logiciel de montage (contrôle optionnel) : bandeau bleu en travers du milieu
+/// (Warp Stabilizer « Click Analyze to begin. ») et écran rouge fixe entre deux plans (Media
+/// Offline), comme sur les exports Premiere de Noar ; rien sur une image normale ni sur un synthé
+/// qui entre et sort dans le plan.
+#[test]
+fn avertissements_du_logiciel_de_montage() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let mut p = master();
+    p.set("edit_warning", true);
+    let warn = |r: &FileReport| r.events.iter().filter(|e| e.check == "edit_warning").map(|e| (e.label.clone(), e.start_frame, e.end_frame, e.experimental)).collect::<Vec<_>>();
+    // Bandeau un peu transparent, texte blanc au centre.
+    let vf = "testsrc2=s=640x360:r=25:d=2,drawbox=x=0:y=166:w=iw:h=22:color=0x1946DC@0.9:t=fill,drawbox=x=284:y=172:w=72:h=8:color=white:t=fill,format=yuv420p";
+    let f = make(&t, &dir, "bandeau.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1"]);
+    assert_eq!(warn(&run(&t, &f, &p)), vec![("Editing software warning banner".to_string(), 0, 49, true)]);
+    // Synthé de la même forme qui entre et sort au milieu du plan : pas un bandeau d'analyse.
+    let vf = "testsrc2=s=640x360:r=25:d=2,drawbox=x=0:y=166:w=iw:h=22:color=0x1946DC@0.9:t=fill:enable='between(t,0.6,1.4)',format=yuv420p";
+    let f = make(&t, &dir, "synthe.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1"]);
+    assert!(warn(&run(&t, &f, &p)).is_empty());
+    // Plan, écran rouge en dégradé avec texte (12 images), plan.
+    let red = "color=c=0xE24A4C:s=640x360:r=25:d=0.48,drawbox=x=0:y=180:w=iw:h=180:color=0x80282E@0.6:t=fill,drawbox=x=120:y=110:w=200:h=10:color=white:t=fill,drawbox=x=120:y=140:w=260:h=10:color=white:t=fill";
+    let vf = format!("testsrc2=s=640x360:r=25:d=1[a];{red}[b];testsrc2=s=640x360:r=25:d=1[c];[a][b][c]concat=n=3,format=yuv420p");
+    let f = make(&t, &dir, "offline.mkv", &["-f", "lavfi", "-i", &vf, "-c:v", "ffv1"]);
+    assert_eq!(warn(&run(&t, &f, &p)), vec![("Media offline screen".to_string(), 25, 36, true)]);
+    // Image normale (mire en mouvement) : rien.
+    let f = make(&t, &dir, "mire.mkv", &["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2,format=yuv420p", "-c:v", "ffv1"]);
+    assert!(warn(&run(&t, &f, &p)).is_empty());
 }

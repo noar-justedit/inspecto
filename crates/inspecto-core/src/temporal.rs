@@ -93,10 +93,10 @@ impl Pair {
 /// Image réduite 64 × 36 : moyenne, maximum, noir, uni sombre.
 #[derive(Clone, Copy, Debug, Default)]
 struct Small {
+    /// Luminance moyenne de l'image 64 × 36.
     luma: f64,
-    max: u8,
-    black: bool,
-    flat: bool,
+    /// Mesures d'uniformité de l'image de 256 px (insertions).
+    uni: Uniform,
 }
 
 /// Accumule les mesures au fil du décodage.
@@ -145,10 +145,18 @@ impl TemporalAnalyzer {
     /// par image) : sert à rejouer les fichiers de mesures de Manuel pour la validation.
     pub fn from_measures(pairs: Vec<Pair>, legacy: Vec<f64>, luma: Vec<f64>) -> Self {
         let mut a = TemporalAnalyzer::new(MAIN_W, 144, 1.0);
-        a.frames = luma.into_iter().map(|l| Small { luma: l, max: 255, black: false, flat: false }).collect();
+        a.frames = luma.into_iter().map(|l| Small { luma: l, uni: Uniform::default() }).collect();
         a.pairs = pairs;
         a.legacy = legacy;
         a
+    }
+
+    /// Ajoute les mesures d'uniformité de chaque image (fichier `_insertions.csv` de Manuel).
+    pub fn with_uniform(mut self, uni: Vec<Uniform>) -> Self {
+        for (f, u) in self.frames.iter_mut().zip(uni) {
+            f.uni = u;
+        }
+        self
     }
 
     /// Ajoute une image en gris 8 bits, pleine résolution.
@@ -161,24 +169,8 @@ impl TemporalAnalyzer {
             self.pairs.push(measure(&main, prev, MAIN_W, self.main_h));
         }
         let n = small.len() as f64;
-        let (mut sum, mut sq, mut mn, mut mx, mut above) = (0u64, 0u64, 255u8, 0u8, 0usize);
-        for &v in &small {
-            sum += v as u64;
-            sq += (v as u64) * (v as u64);
-            mn = mn.min(v);
-            mx = mx.max(v);
-            if v > 16 {
-                above += 1;
-            }
-        }
-        let mean = sum as f64 / n;
-        let var = sq as f64 / n - mean * mean;
-        self.frames.push(Small {
-            luma: mean,
-            max: mx,
-            black: mean <= 12.0 && above <= 23 && mx <= 28,
-            flat: mean > 12.0 && mean <= 22.0 && mx <= 28 && mx - mn <= 12 && var <= 4.0,
-        });
+        let sum: u64 = small.iter().map(|&v| v as u64).sum();
+        self.frames.push(Small { luma: sum as f64 / n, uni: Uniform::measure(&main, MAIN_W, self.main_h) });
         if let Some(prev) = &self.prev_small {
             let sd: u64 = small.iter().zip(prev).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum();
             self.legacy.push(sd as f64 / n);
@@ -194,6 +186,11 @@ impl TemporalAnalyzer {
     /// Luminance moyenne de l'image `f` (image réduite, 0-255).
     pub fn luma(&self, f: i64) -> Option<f64> {
         usize::try_from(f).ok().and_then(|i| self.frames.get(i)).map(|x| x.luma)
+    }
+
+    /// Mesures d'uniformité par image (image de 256 px).
+    pub fn uniform(&self) -> Vec<Uniform> {
+        self.frames.iter().map(|f| f.uni).collect()
     }
 
     /// Mesures par paire, pour le réglage des seuils : (image, écart moyen, pire case, part
@@ -231,6 +228,219 @@ fn measure(cur: &[u8], prev: &[u8], w: usize, h: usize) -> Pair {
     }
     let size = (w * h) as f64;
     Pair::new(total as f64 / size, local, c3 as f64 / size)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Insertions d'images unies (script 11.6 de Manuel : `MeasureUniform`, `AnomalousInsertions`)
+// ---------------------------------------------------------------------------------------------
+
+/// Ton d'une image unie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tone {
+    Black,
+    White,
+    Solid,
+}
+
+/// Mesures d'uniformité d'une image de 256 px en gris : moyenne, extrêmes, écart type, moyennes
+/// la plus basse et la plus haute des cases de 6 × 6 (cases de bord comprises, à leur taille).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Uniform {
+    pub mean: f64,
+    pub min: u8,
+    pub max: u8,
+    pub sd: f64,
+    pub tile_lo: f64,
+    pub tile_hi: f64,
+    /// Noir strict.
+    pub black: bool,
+    /// Noir toléré (presque noir).
+    pub flat: bool,
+    /// Image unie (noir strict ou toléré, blanc, autre ton), sinon `None`.
+    pub kind: Option<Tone>,
+}
+
+impl Uniform {
+    /// Mesure une image (`w` × `h`, gris 8 bits).
+    pub fn measure(img: &[u8], w: usize, h: usize) -> Uniform {
+        let (mut min, mut max, mut sum, mut sq) = (255u8, 0u8, 0u64, 0u64);
+        let (mut lo, mut hi) = (255.0f64, 0.0f64);
+        for ty in (0..h).step_by(TILE) {
+            let hh = TILE.min(h - ty);
+            for tx in (0..w).step_by(TILE) {
+                let ww = TILE.min(w - tx);
+                let mut ts = 0u64;
+                for y in 0..hh {
+                    let i = (ty + y) * w + tx;
+                    for &v in &img[i..i + ww] {
+                        ts += v as u64;
+                        sq += (v as u64) * (v as u64);
+                        min = min.min(v);
+                        max = max.max(v);
+                    }
+                }
+                sum += ts;
+                let tm = ts as f64 / (ww * hh) as f64;
+                lo = lo.min(tm);
+                hi = hi.max(tm);
+            }
+        }
+        let size = (w * h).max(1) as f64;
+        let mean = sum as f64 / size;
+        let sd = (sq as f64 / size - mean * mean).max(0.0).sqrt();
+        Uniform::classify(mean, min, max, sd, lo, hi)
+    }
+
+    /// Classe une image d'après ses mesures (seuils du script 11.6).
+    pub fn classify(mean: f64, min: u8, max: u8, sd: f64, tile_lo: f64, tile_hi: f64) -> Uniform {
+        let black = mean <= 5.0 && max <= 12 && sd <= 2.5 && tile_hi <= 8.0;
+        let flat = !black && mean <= 22.0 && max <= 40 && sd <= 5.0 && tile_hi - tile_lo <= 8.0;
+        let uniform = sd <= 5.0 && tile_hi - tile_lo <= 8.0 && max.saturating_sub(min) <= 24;
+        let kind = if black || flat {
+            Some(Tone::Black)
+        } else if uniform {
+            Some(if mean >= 233.0 { Tone::White } else { Tone::Solid })
+        } else {
+            None
+        };
+        Uniform { mean, min, max, sd, tile_lo, tile_hi, black, flat, kind }
+    }
+
+    fn black_candidate(&self) -> bool {
+        self.black || self.flat
+    }
+}
+
+/// Insertion retenue : images (relatives), ton, moyennes, flancs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Insertion {
+    pub start: i64,
+    pub end: i64,
+    pub tone: Tone,
+    pub avg: f64,
+    pub max: u8,
+    /// Noir toléré (presque noir) dans l'insertion.
+    pub near: bool,
+    pub before: f64,
+    pub after: f64,
+    pub in_mad: f64,
+    pub out_mad: f64,
+}
+
+/// Flanc d'un noir (script 11.5, inchangé en 11.6) : montée nette de la luminance vers l'image
+/// voisine, comparée à la médiane d'au plus 3 images non noires de ce côté.
+#[allow(clippy::too_many_arguments)]
+fn black_flank(u: &[Uniform], edge: usize, step: isize, peak: f64, min_drop: f64, max_ratio: f64, min_mad: f64, edge_mad: f64) -> bool {
+    let adjacent = u[edge].mean;
+    if adjacent - peak < min_drop || peak > max_ratio * adjacent || edge_mad < min_mad {
+        return false;
+    }
+    let mut context = Vec::new();
+    let mut i = edge as isize;
+    for _ in 0..3 {
+        if i < 0 || i >= u.len() as isize || u[i as usize].black_candidate() {
+            break;
+        }
+        context.push(u[i as usize].mean);
+        i += step;
+    }
+    let med = median(&context);
+    adjacent - peak >= 0.65 * (med - peak).max(0.0)
+}
+
+/// Flanc d'un autre ton : le changement d'entrée (ou de sortie) dépasse 12 et vaut au moins
+/// 1,5 fois la médiane d'au plus 3 changements plus loin de ce côté (disparition de la structure,
+/// même à luminance moyenne égale).
+fn uniform_flank(mads: &[f64], n: usize, edge: usize, step: isize, edge_mad: f64) -> bool {
+    if edge_mad < 12.0 {
+        return false;
+    }
+    let mut context = Vec::new();
+    let mut i = edge as isize;
+    for _ in 0..3 {
+        let j = i + step;
+        if j < 0 || j >= n as isize {
+            break;
+        }
+        context.push(mads[i.min(j) as usize]);
+        i += step;
+    }
+    context.is_empty() || edge_mad >= 1.5 * median(&context)
+}
+
+/// Insertions d'images unies (`AnomalousInsertions`). `mads[i]` : écart moyen entre les images
+/// i et i+1 (image de 256 px). Rend les insertions retenues et l'état de chaque image, avec les
+/// mots du fichier `_insertions.csv` du script.
+pub fn insertions(u: &[Uniform], mads: &[f64]) -> (Vec<Insertion>, Vec<&'static str>) {
+    let n = u.len();
+    let mut status: Vec<&'static str> = u
+        .iter()
+        .map(|x| if x.black { "strict-black-candidate" } else if x.flat { "black-candidate" } else if x.kind.is_some() { "uniform-candidate" } else { "spatial-reject" })
+        .collect();
+    let mut out = Vec::new();
+    let mut f = 0usize;
+    while f < n {
+        let Some(kind) = u[f].kind else {
+            f += 1;
+            continue;
+        };
+        let a = f;
+        let first = u[f].mean;
+        let (mut sum, mut peak, mut max, mut near) = (0.0f64, 0.0f64, 0u8, false);
+        // Un ton uni reste groupé tant que sa moyenne reste à 8 de la première image ; un noir
+        // n'est jamais coupé en morceaux.
+        while f < n && u[f].kind == Some(kind) && (kind == Tone::Black || (u[f].mean - first).abs() <= 8.0) {
+            sum += u[f].mean;
+            peak = peak.max(u[f].mean);
+            max = max.max(u[f].max);
+            near |= u[f].flat;
+            f += 1;
+        }
+        let len = f - a;
+        let st = if a == 0 || f == n {
+            "range-edge"
+        } else if len > if kind == Tone::Black && !near { 10 } else { 2 } {
+            "duration-reject"
+        } else {
+            let (in_mad, out_mad) = (mads[a - 1], mads[f - 1]);
+            let ok = if kind == Tone::Black {
+                let min_drop = if near { 20.0 } else if len <= 2 { 5.0 } else { 12.0 };
+                let ratio = if near { 0.50 } else if len <= 2 { 0.25 } else { 0.15 };
+                black_flank(u, a - 1, -1, peak, min_drop, ratio, min_drop, in_mad) && black_flank(u, f, 1, peak, min_drop, ratio, min_drop, out_mad)
+            } else {
+                let mut ok = uniform_flank(mads, n, a - 1, -1, in_mad) && uniform_flank(mads, n, f, 1, out_mad);
+                // Un passage progressif d'un ton uni à un autre n'est pas une insertion.
+                if u[a - 1].kind.is_some() && u[f].kind.is_some() {
+                    let center = sum / len as f64;
+                    if (u[a - 1].mean - center) * (u[f].mean - center) <= 0.0 {
+                        ok = false;
+                    }
+                }
+                ok
+            };
+            if ok {
+                out.push(Insertion {
+                    start: a as i64,
+                    end: f as i64 - 1,
+                    tone: kind,
+                    avg: sum / len as f64,
+                    max,
+                    near,
+                    before: u[a - 1].mean,
+                    after: u[f].mean,
+                    in_mad,
+                    out_mad,
+                });
+                "accepted"
+            } else {
+                "context-reject"
+            }
+        };
+        for x in &mut status[a..f] {
+            *x = st;
+        }
+    }
+    (out, status)
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -733,9 +943,8 @@ enum Kind {
     Poster,
     Drop,
     Complex,
-    Black,
-    DarkInsert,
-    Flash,
+    /// Insertion d'image unie (noir, blanc, autre ton).
+    Insert,
 }
 
 impl Kind {
@@ -756,13 +965,13 @@ struct Marker {
     detail: String,
     /// Paire isolée : médiane et nombre des voisines, rapport à la médiane.
     rel: Option<(f64, usize, f64)>,
-    /// Noir court inséré entre deux images (à voir), et non amorce ou noir long.
-    inserted: bool,
+    /// Ton de l'insertion (repère `Insert`).
+    tone: Option<Tone>,
 }
 
 impl Marker {
     fn new(kind: Kind, start: i64, end: i64, label: impl Into<String>, detail: impl Into<String>) -> Self {
-        Marker { kind, start, end, runs: Vec::new(), interval: None, label: label.into(), detail: detail.into(), rel: None, inserted: false }
+        Marker { kind, start, end, runs: Vec::new(), interval: None, label: label.into(), detail: detail.into(), rel: None, tone: None }
     }
 }
 
@@ -931,52 +1140,33 @@ pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64) -> TemporalRes
     let mut m = a.pairs.clone();
     let phases = classify(&mut m, &a.legacy, &shots, fps);
 
-    // Repères spatiaux : noir, insertion sombre unie, flash.
-    let mut spatial: Vec<Marker> = Vec::new();
-    let mut f = 0usize;
-    while f < a.frames.len() {
-        if !a.frames[f].black {
-            f += 1;
-            continue;
-        }
-        let s = f;
-        while f < a.frames.len() && a.frames[f].black {
-            f += 1;
-        }
-        let avg = a.frames[s..f].iter().map(|x| x.luma).sum::<f64>() / (f - s) as f64;
-        let mx = a.frames[s..f].iter().map(|x| x.max).max().unwrap_or(0);
-        let (s, e) = (s as i64, f as i64 - 1);
-        // Un noir court entre deux images (pas en tête ni en fin) est une insertion à voir ;
-        // une amorce ou un noir long est noté sans alerte.
-        let inserted = s > 0 && e < n - 1 && e - s < (fps / 2).max(1);
-        let mut mk = Marker::new(Kind::Black, s, e, if inserted { "Short black insert" } else { "Black / near-black" }, format!("{} frame(s), mean luma {avg:.1}, max {mx} (reduced grey){}", e - s + 1, if mx == 0 { ", all samples zero" } else { "" }));
-        mk.inserted = inserted;
-        spatial.push(mk);
-    }
-    let mut f = 1usize;
-    while f < a.frames.len() {
-        if !a.frames[f].flat {
-            f += 1;
-            continue;
-        }
-        let s = f;
-        while f < a.frames.len() && a.frames[f].flat {
-            f += 1;
-        }
-        if f < a.frames.len() && f - s <= (fps as usize / 2).max(1) && a.legacy[s - 1] >= 30.0 && a.legacy[f - 1] >= 30.0 {
-            let avg = a.frames[s..f].iter().map(|x| x.luma).sum::<f64>() / (f - s) as f64;
-            spatial.push(Marker::new(Kind::DarkInsert, s as i64, f as i64 - 1, "Short dark uniform insert", format!("{} frame(s), mean luma {avg:.1}, abrupt changes on both sides", f - s)));
-        }
-    }
-    let single_thr = (shot_thr * 1.75).max(30.0);
-    for i in 0..a.legacy.len().saturating_sub(1) {
-        let (min, mout) = (a.legacy[i], a.legacy[i + 1]);
-        let fr = i + 1;
-        // Une image isolée sombre est déjà couverte par le noir.
-        if min >= single_thr && mout >= single_thr && a.frames[fr].luma >= 220.0 {
-            spatial.push(Marker::new(Kind::Flash, fr as i64, fr as i64, "Flash (isolated bright frame)", format!("mean luma {:.1}, change in {min:.1} / out {mout:.1}", a.frames[fr].luma)));
-        }
-    }
+    // Insertions d'images unies (noir, blanc, autre ton), sur l'image de 256 px.
+    let uni: Vec<Uniform> = a.frames.iter().map(|x| x.uni).collect();
+    let mads: Vec<f64> = a.pairs.iter().map(|p| p.mad).collect();
+    let spatial: Vec<Marker> = insertions(&uni, &mads)
+        .0
+        .into_iter()
+        .map(|x| {
+            let label = match x.tone {
+                Tone::Black => "Black frame insertion",
+                Tone::White => "White frame insertion",
+                Tone::Solid => "Uniform-tone frame insertion (solid colour candidate)",
+            };
+            let detail = format!(
+                "{} frame(s), mean luma {:.1}, max {}; neighbours {:.1} / {:.1}; change in {:.1} / out {:.1} (reduced grey, colour not measured)",
+                x.end - x.start + 1,
+                x.avg,
+                x.max,
+                x.before,
+                x.after,
+                x.in_mad,
+                x.out_mad
+            );
+            let mut mk = Marker::new(Kind::Insert, x.start, x.end, label, detail);
+            mk.tone = Some(x.tone);
+            mk
+        })
+        .collect();
 
     // Suites de répétitions par plan (une suite commence à la première copie : A-B-B-C, le
     // second B).
@@ -1041,9 +1231,9 @@ pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64) -> TemporalRes
                 Kind::Hold => ("temporal.hold", Severity::Warning, false),
                 Kind::Cadence | Kind::Poster => ("temporal.cadence", Severity::Warning, false),
                 Kind::Drop => ("temporal.dropped_cadence", Severity::Warning, true),
-                Kind::Black if mk.inserted => ("temporal.single_frame", Severity::Warning, false),
-                Kind::Black => ("temporal.dark_segment", Severity::Info, false),
-                Kind::DarkInsert | Kind::Flash => ("temporal.single_frame", Severity::Warning, false),
+                // Tous tons : avertissement à revoir à la main (Manuel, 8 déc. 2026 : seuils des tons
+                // autres que le noir gardés tels quels, à affiner plus tard si besoin).
+                Kind::Insert => ("temporal.single_frame", Severity::Warning, false),
             };
             Event {
                 check: check.into(),
@@ -1068,12 +1258,13 @@ pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64) -> TemporalRes
     TemporalResult { events, shot_count: shots.len(), shots, median_mad: med }
 }
 
-/// Présentation (script 11.4, `Get-Review89Base`) : répétitions couvertes par du noir retirées ;
+/// Présentation (script 11.6, `Get-Review89Base`) : répétitions couvertes par une insertion
+/// (image source comprise) retirées ;
 /// deux répétitions nettes à une seconde d'écart dans un plan court = cadence ; une cadence
 /// régulière qui finit près d'un bord du plan s'étend jusqu'à lui (zone à revoir, pas de copie
 /// inventée).
 fn review_base(original: Vec<Marker>, shots: &[(i64, i64)], phases: &[PhaseSector], fps: i64) -> Vec<Marker> {
-    let blacks: Vec<(i64, i64)> = original.iter().filter(|m| m.kind == Kind::Black).map(|m| (m.start, m.end)).collect();
+    let blacks: Vec<(i64, i64)> = original.iter().filter(|m| m.kind == Kind::Insert).map(|m| (m.start, m.end)).collect();
     let remaining = original.into_iter().filter(|m| !(matches!(m.kind, Kind::Hold | Kind::Repeat) && blacks.iter().any(|b| b.0 < m.start && b.1 >= m.end)));
     let mut result = Vec::new();
     let mut by_shot: Vec<Vec<Marker>> = vec![Vec::new(); shots.len()];
@@ -1462,6 +1653,69 @@ mod tests {
         lm[29] = 60.0;
         lm[31] = 60.0; // trop près de la précédente : ignorée
         assert_eq!(build_shots(&lm, 100, 20.0), vec![(0, 29), (30, 99)]);
+    }
+
+    /// Images unies de 12 × 12 aux niveaux donnés, écarts = différences de niveau
+    /// (`InsertionTestFrames` du script 11.6).
+    fn tone_frames(levels: &[u8]) -> (Vec<Uniform>, Vec<f64>) {
+        let u = levels.iter().map(|&l| Uniform::measure(&[l; 144], 12, 12)).collect();
+        let m = levels.windows(2).map(|w| (w[1] as f64 - w[0] as f64).abs()).collect();
+        (u, m)
+    }
+
+    fn expect_insert(levels: &[u8], want: Option<(Tone, i64, i64)>) {
+        let (u, m) = tone_frames(levels);
+        let got: Vec<(Tone, i64, i64)> = insertions(&u, &m).0.iter().map(|x| (x.tone, x.start, x.end)).collect();
+        assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "{levels:?}");
+    }
+
+    /// Autotests du script 11.6 (`TestInsertions`).
+    #[test]
+    fn insertions_autotests_11_6() {
+        expect_insert(&[80, 80, 2, 80, 80], Some((Tone::Black, 2, 2)));
+        expect_insert(&[80, 80, 2, 2, 100, 100], Some((Tone::Black, 2, 3)));
+        expect_insert(&[80, 80, 16, 16, 80, 80], Some((Tone::Black, 2, 3)));
+        expect_insert(&[80, 80, 16, 16, 16, 80, 80], None);
+        expect_insert(&[80, 80, 2, 2, 2, 2, 2, 80, 80], Some((Tone::Black, 2, 6)));
+        expect_insert(&[80, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 80], None);
+        expect_insert(&[80, 50, 24, 12, 2, 12, 24, 50, 80], None);
+        expect_insert(&[80, 45, 24, 2, 24, 45, 80], None);
+        expect_insert(&[120, 120, 54, 54, 130, 130], Some((Tone::Solid, 2, 3)));
+        expect_insert(&[80, 80, 182, 80, 80], Some((Tone::Solid, 2, 2)));
+        expect_insert(&[80, 80, 255, 80, 80], Some((Tone::White, 2, 2)));
+        expect_insert(&[80, 80, 128, 128, 128, 80, 80], None);
+        expect_insert(&[2, 80, 80, 80, 2], None);
+        expect_insert(&[8, 8, 2, 8, 8], None);
+        // Point lumineux localisé : pas une image unie.
+        let (mut u, m) = tone_frames(&[80, 80, 2, 80, 80]);
+        let mut patch = [0u8; 144];
+        patch[..6].fill(100);
+        u[2] = Uniform::measure(&patch, 12, 12);
+        assert!(insertions(&u, &m).0.is_empty());
+        // Même luminance moyenne, mais la structure disparaît.
+        let (mut u, mut m) = tone_frames(&[80, 80, 80, 80, 80]);
+        let checker: Vec<u8> = (0..144).map(|j| if j % 2 == 0 { 30 } else { 130 }).collect();
+        for (i, x) in u.iter_mut().enumerate() {
+            if i != 2 {
+                *x = Uniform::measure(&checker, 12, 12);
+            }
+        }
+        m[1] = 50.0;
+        m[2] = 50.0;
+        let got = insertions(&u, &m).0;
+        assert_eq!(got.iter().map(|x| (x.start, x.end)).collect::<Vec<_>>(), vec![(2, 2)]);
+    }
+
+    /// États par image, avec les mots du fichier `_insertions.csv`.
+    #[test]
+    fn etats_des_insertions() {
+        let (u, m) = tone_frames(&[80, 2, 80, 80, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 80, 2]);
+        let st = insertions(&u, &m).1;
+        // Une image grise unie en tête de fichier : bord, pas jugée.
+        assert_eq!(st[0], "range-edge");
+        assert_eq!(st[1], "accepted");
+        assert_eq!(st[4], "duration-reject");
+        assert_eq!(st[16], "range-edge");
     }
 
     #[test]

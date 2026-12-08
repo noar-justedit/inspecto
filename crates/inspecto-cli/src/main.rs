@@ -18,6 +18,9 @@ const USAGE: &str = "usage: inspecto [options] <files or folders>...
   --set <setting>=<value>   change a detection setting (repeatable)
   --format <list>           report formats, comma separated: html,json,csv,pdf (default html,json,csv)
   --reference <file>        source file for the 'compare' check
+  --range <in>-<out>        analyse only this part of each file: source timecodes
+                            (01:00:10:00-01:02:00:00) or frame numbers from the first frame
+                            (250-3000), both included
   --out <folder>            report folder (default: current folder)
   --name <stem>             report file name (default: inspecto_<file>_<UTC date-time>;
                             an existing report with that name is replaced)
@@ -64,6 +67,7 @@ fn run() -> anyhow::Result<i32> {
     let mut reference: Option<PathBuf> = None;
     let mut out = PathBuf::from(".");
     let mut name: Option<String> = None;
+    let mut range: Option<String> = None;
     let mut thumbs = true;
     let mut dump = false;
     let mut inputs = Vec::new();
@@ -143,6 +147,11 @@ fn run() -> anyhow::Result<i32> {
             "--reference" => reference = Some(path_value(&mut args, &a)?),
             "--out" => out = path_value(&mut args, &a)?,
             "--name" => name = Some(value(&mut args, &a)?),
+            "--range" => {
+                let v = value(&mut args, &a)?;
+                anyhow::ensure!(v.split_once('-').is_some(), "--range expects <in>-<out>");
+                range = Some(v);
+            }
             "--no-thumbnails" => thumbs = false,
             "--dump-sharpness" => dump = true,
             "--list-checks" => {
@@ -197,7 +206,14 @@ fn run() -> anyhow::Result<i32> {
     let ctl = Control::new();
     let mut reports = Vec::new();
     for f in &files {
-        let r = analyze::analyze_file(&tools, f, &profile, reference.as_deref(), &|_| {}, &ctl);
+        let part = match &range {
+            Some(spec) => match part_of(&tools, f, spec) {
+                Ok(p) => Some(p),
+                Err(e) => anyhow::bail!("{}: {e}", f.display()),
+            },
+            None => None,
+        };
+        let r = analyze::analyze_part(&tools, f, &profile, reference.as_deref(), part, &|_| {}, &ctl);
         eprintln!(
             "{:<40} {:>8}  {} errors, {} warnings, {} info  ({:.1} s){}",
             r.name,
@@ -236,4 +252,24 @@ fn run() -> anyhow::Result<i32> {
         Verdict::Problem | Verdict::Failed => 2,
     });
     Ok(worst.max().unwrap_or(0))
+}
+
+/// Portion `<in>-<out>` d'un fichier : TC source ou numéros d'image depuis la première image,
+/// bornes comprises. Rend les images relatives au début du fichier.
+fn part_of(tools: &Tools, f: &std::path::Path, spec: &str) -> anyhow::Result<(i64, i64)> {
+    let (a, b) = spec.split_once('-').ok_or_else(|| anyhow::anyhow!("--range expects <in>-<out>"))?;
+    let (a, b) = (a.trim(), b.trim());
+    let frame = |s: &str| -> anyhow::Result<i64> {
+        if s.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(s.parse()?);
+        }
+        let info = inspecto_core::probe::probe(tools, f)?;
+        let (base, start) = info.tc_origin();
+        let n = base.parse(s).ok_or_else(|| anyhow::anyhow!("--range: {s} is not a timecode at {} fps", base.fps))?;
+        anyhow::ensure!(n >= start, "--range: {s} is before the start of the file");
+        Ok(n - start)
+    };
+    let (a, b) = (frame(a)?, frame(b)?);
+    anyhow::ensure!(a <= b, "--range: the end is before the start");
+    Ok((a, b))
 }

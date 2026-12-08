@@ -102,12 +102,24 @@ impl Channel {
 pub struct Waveform {
     /// Piste audio (1 = première).
     pub track: u32,
+    /// Début de la première fenêtre, en secondes depuis le début du fichier (analyse d'une
+    /// portion seulement).
+    pub start_s: f64,
     pub window_s: f64,
     pub peaks: Vec<f32>,
     /// Crête par fenêtre, canal par canal.
     pub channel_peaks: Vec<Vec<f32>>,
     /// True peak par fenêtre (linéaire), si la passe loudness / true peak a tourné.
     pub true_peaks: Vec<f32>,
+}
+
+impl Waveform {
+    /// Fenêtre qui contient l'instant `t` (secondes depuis le début du fichier) ; `None` avant
+    /// le début de la portion analysée.
+    pub fn window_at(&self, t: f64) -> Option<usize> {
+        let x = (t - self.start_s) / self.window_s;
+        (x >= 0.0).then_some(x as usize)
+    }
 }
 
 pub struct AudioResult {
@@ -117,6 +129,7 @@ pub struct AudioResult {
 }
 
 /// Analyse un flux audio (index dans la liste des flux audio du fichier).
+#[allow(clippy::too_many_arguments)]
 pub fn analyze_stream(
     tools: &Tools,
     path: &Path,
@@ -125,6 +138,7 @@ pub fn analyze_stream(
     audio_index: usize,
     p: &Profile,
     ctx: &TcCtx,
+    window: Option<&crate::tools::Window>,
     ctl: &Control,
     meter: &crate::control::Meter,
 ) -> anyhow::Result<AudioResult> {
@@ -132,7 +146,7 @@ pub fn analyze_stream(
     let rate = a.sample_rate.max(1) as usize;
     let win = (((rate as f64) * WIN_S).round() as usize).max(1);
     let mut child = crate::tools::command(&tools.ffmpeg)
-        .args(crate::tools::input_opts(container))
+        .args(crate::tools::input_opts(container, window))
         .arg("-i")
         .arg(path)
         .args(["-map", &format!("0:{}", a.index), "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])
@@ -344,7 +358,7 @@ pub fn analyze_stream(
     let windows = chans.iter().map(|c| c.win_peak.len()).max().unwrap_or(0);
     let peaks = (0..windows).map(|w| chans.iter().filter_map(|c| c.win_peak.get(w)).fold(0f64, |m, v| m.max(*v)) as f32).collect();
     let channel_peaks = chans.iter().map(|c| c.win_peak.iter().map(|v| *v as f32).collect()).collect();
-    let waveform = Waveform { track: audio_index as u32 + 1, window_s: WIN_S, peaks, channel_peaks, true_peaks: Vec::new() };
+    let waveform = Waveform { track: audio_index as u32 + 1, start_s: window.map(|w| w.start as f64 / w.rate).unwrap_or(0.0), window_s: WIN_S, peaks, channel_peaks, true_peaks: Vec::new() };
     Ok(AudioResult { waveform, events: ev, channels: sums })
 }
 
@@ -424,13 +438,14 @@ fn source(g: &Program) -> String {
 }
 
 /// Phase, loudness et true peak d'un programme.
-pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program, duration_s: f64, p: &Profile, ctx: &TcCtx, ctl: &Control, meters: [&crate::control::Meter; 2]) -> anyhow::Result<ProgramResult> {
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program, duration_s: f64, p: &Profile, ctx: &TcCtx, window: Option<&crate::tools::Window>, ctl: &Control, meters: [&crate::control::Meter; 2]) -> anyhow::Result<ProgramResult> {
     let mut ev = Vec::new();
     let name = g.name();
 
     // Phase : corrélation gauche / droite par fenêtres d'une seconde.
     if p.on("phase") && g.channels == 2 && !ctl.cancelled() {
-        let phase = phase_windows(tools, path, container, g, ctl, meters[0])?;
+        let phase = phase_windows(tools, path, container, g, window, ctl, meters[0])?;
         let corr = p.v("phase.correlation");
         let bad: Vec<i64> = phase.iter().enumerate().filter(|(_, v)| **v < corr).map(|(i, _)| i as i64).collect();
         for (x, y) in runs(&bad, 0) {
@@ -444,7 +459,7 @@ pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program,
     let mut loudness = None;
     let mut true_peaks = Vec::new();
     if (p.on("loudness") || p.on("true_peak")) && !ctl.cancelled() {
-        let m = measure_program(tools, path, container, g, ctl, meters[1])?;
+        let m = measure_program(tools, path, container, g, window, ctl, meters[1])?;
         if let Some(m) = m {
             let tp_db = db(m.true_peaks.iter().cloned().fold(0f32, f32::max) as f64);
             if p.on("true_peak") {
@@ -492,10 +507,10 @@ pub fn analyze_program(tools: &Tools, path: &Path, container: &str, g: &Program,
 }
 
 /// Corrélation gauche / droite, une valeur par seconde de programme.
-fn phase_windows(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Vec<f64>> {
+fn phase_windows(tools: &Tools, path: &Path, container: &str, g: &Program, window: Option<&crate::tools::Window>, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Vec<f64>> {
     let graph = format!("{}asetnsamples=n={}:p=0,aphasemeter=video=0,ametadata=mode=print:key=lavfi.aphasemeter.phase:file=-[o]", source(g), g.sample_rate.max(1));
     let mut child = crate::tools::command(&tools.ffmpeg)
-        .args(crate::tools::input_opts(container))
+        .args(crate::tools::input_opts(container, window))
         .arg("-i")
         .arg(path)
         .args(["-filter_complex", &graph, "-map", "[o]", "-f", "null", "-"])
@@ -532,7 +547,7 @@ struct ProgramMeasure {
 
 /// Une seule lecture : `ebur128` mesure la loudness pendant qu'une copie suréchantillonnée
 /// 4 fois sort en PCM pour le true peak par fenêtre. `None` si l'analyse a été arrêtée.
-fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Option<ProgramMeasure>> {
+fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, window: Option<&crate::tools::Window>, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Option<ProgramMeasure>> {
     let tmp = crate::tools::TempDir::new("r128")?;
     let over = g.sample_rate.max(1) as usize * 4;
     let graph = format!("{}asplit=2[a][b];[a]ebur128=metadata=1:framelog=verbose,ametadata=mode=print:key=lavfi.r128.S:file=s.txt[ao];[b]aresample={over}[bo]", source(g));
@@ -540,6 +555,7 @@ fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, ctl
         .current_dir(&tmp.0)
         .args(["-hide_banner", "-nostdin", "-nostats", "-noautorotate"])
         .args(if container.contains("mov") { vec!["-ignore_chapters", "1"] } else { vec![] })
+        .args(window.map(|w| w.args().to_vec()).unwrap_or_default())
         .arg("-i")
         .arg(crate::tools::absolute(path))
         .args(["-filter_complex", &graph, "-map", "[ao]", "-f", "null", "-", "-map", "[bo]", "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])

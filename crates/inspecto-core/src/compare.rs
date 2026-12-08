@@ -25,7 +25,10 @@ fn values(txt: &str, key: &str) -> Vec<f64> {
         .collect()
 }
 
-pub fn compare(tools: &Tools, path: &Path, reference: &Path, w: u32, h: u32, psnr_min: f64, ctx: &TcCtx, ctl: &Control) -> anyhow::Result<(Vec<Event>, CompareSummary)> {
+#[allow(clippy::too_many_arguments)]
+pub fn compare(tools: &Tools, path: &Path, reference: &Path, w: u32, h: u32, psnr_min: f64, ctx: &TcCtx, window: Option<&crate::tools::Window>, ctl: &Control) -> anyhow::Result<(Vec<Event>, CompareSummary)> {
+    // Portion : la même sur le fichier et sur sa source (images supposées alignées).
+    let win: Vec<String> = window.map(|w| w.args().to_vec()).unwrap_or_default();
     let tmp = crate::tools::TempDir::new("cmp")?;
     let graph = format!(
         "[0:v:0]setpts=PTS-STARTPTS,format=yuv444p10le,split[a1][a2];\
@@ -34,9 +37,13 @@ pub fn compare(tools: &Tools, path: &Path, reference: &Path, w: u32, h: u32, psn
     );
     let mut child = crate::tools::command(&tools.ffmpeg)
         .current_dir(&tmp.0)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-noautorotate", "-i"])
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-noautorotate"])
+        .args(&win)
+        .arg("-i")
         .arg(crate::tools::absolute(path))
-        .args(["-noautorotate", "-i"])
+        .arg("-noautorotate")
+        .args(&win)
+        .arg("-i")
         .arg(crate::tools::absolute(reference))
         .args(["-filter_complex", &graph, "-map", "[p]", "-f", "null", "-", "-map", "[s]", "-f", "null", "-"])
         .stdout(std::process::Stdio::null())
