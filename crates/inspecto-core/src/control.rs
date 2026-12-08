@@ -12,6 +12,9 @@ use std::time::Duration;
 pub struct Control {
     cancel: AtomicBool,
     pause: AtomicBool,
+    /// Étape en cours une fois les lectures finies (texte anglais, traduit par l'interface) :
+    /// l'avancement est à 100 % mais l'analyse continue (visages, classement, mesures).
+    stage: std::sync::Mutex<&'static str>,
 }
 
 impl Control {
@@ -23,6 +26,15 @@ impl Control {
     pub fn reset(&self) {
         self.cancel.store(false, Ordering::Relaxed);
         self.pause.store(false, Ordering::Relaxed);
+        self.set_stage("");
+    }
+
+    pub fn set_stage(&self, s: &'static str) {
+        *self.stage.lock().unwrap() = s;
+    }
+
+    pub fn stage(&self) -> &'static str {
+        *self.stage.lock().unwrap()
     }
 
     pub fn cancel(&self) {

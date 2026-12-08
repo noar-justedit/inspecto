@@ -245,10 +245,24 @@ impl SharpnessAnalyzer {
                 );
                 continue;
             }
-            let low: Vec<i64> = ss.iter().filter(|s| s.1 < rules.drop * reference).map(|s| s.0).collect();
-            for (x, y) in runs(&low, SAMPLE_EVERY) {
+            // Mesure lissée (médiane sur une seconde) : une image plus nette au milieu d'un passage
+            // flou (mouvement, détail qui passe) ne coupe pas le passage. Deux passages flous
+            // séparés de moins de 2 s n'en font qu'un. Vérifié sur des rushes de Manuel (cuisine,
+            // caméra à l'épaule) : un passage hors point de 25 s était signalé sur 7,5 s seulement.
+            let half = (ctx.rate / 2.0).round() as i64;
+            let smooth: Vec<(i64, f64)> = ss
+                .iter()
+                .map(|&(f, _)| {
+                    let mut w: Vec<f64> = ss.iter().filter(|s| (s.0 - f).abs() <= half).map(|s| s.1).collect();
+                    w.sort_by(|x, y| x.total_cmp(y));
+                    (f, w[w.len() / 2])
+                })
+                .collect();
+            let low: Vec<i64> = smooth.iter().filter(|s| s.1 < rules.drop * reference).map(|s| s.0).collect();
+            let gap = (2.0 * ctx.rate).round() as i64;
+            for (x, y) in runs(&low, gap) {
                 if y - x + 1 >= min_len {
-                    let worst = ss.iter().filter(|s| s.0 >= x && s.0 <= y).map(|s| s.1).fold(f64::MAX, f64::min);
+                    let worst = smooth.iter().filter(|s| s.0 >= x && s.0 <= y).map(|s| s.1).fold(f64::MAX, f64::min);
                     let share = (y - x + 1) as f64 / len as f64 * 100.0;
                     ev.push(
                         ctx.event(
@@ -350,6 +364,33 @@ mod tests {
         let (f_sharp, f_soft, f_mixed) = (f_sharp.unwrap(), f_soft.unwrap(), f_mixed.unwrap());
         assert!(f_soft < f_sharp * 0.35, "{f_soft} {f_sharp}");
         assert!(f_mixed > f_sharp * 0.8, "{f_mixed} {f_sharp}");
+    }
+
+    fn series(values: &[(i64, f64)]) -> SharpnessAnalyzer {
+        SharpnessAnalyzer {
+            samples: values
+                .iter()
+                .map(|&(frame, f)| Sample { frame, lap: 0.0, lap_half: 0.0, luma: 80.0, focus: Some(f), tiles: [f32::NAN; GRID_W * GRID_H] })
+                .collect(),
+        }
+    }
+
+    /// Passage hors point de 10 s avec des images plus nettes çà et là : un seul défaut, sur
+    /// tout le passage (forme des rushes de Manuel).
+    #[test]
+    fn passage_flou_non_coupe_par_une_image_nette() {
+        let v: Vec<(i64, f64)> = (0..1000)
+            .step_by(2)
+            .map(|f| {
+                let soft = (250..500).contains(&f);
+                let spike = f % 40 == 0;
+                (f, if soft { if spike { 0.2 } else { 0.04 } } else if f % 6 == 0 { 0.15 } else { 0.3 })
+            })
+            .collect();
+        let ctx = TcCtx { base: crate::timecode::TcBase { fps: 25, drop: false }, start: 0, rate: 25.0 };
+        let ev = series(&v).focus_events(&[(0, 999)], &ctx, &FocusRules { drop: 0.25, min_s: 3.0, global_min: 0.12 });
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(ev[0].start_frame <= 256 && ev[0].end_frame >= 492, "{:?}", (ev[0].start_frame, ev[0].end_frame));
     }
 
     #[test]

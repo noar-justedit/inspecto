@@ -209,6 +209,11 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        // FFmpeg a pu disparaître depuis l'ouverture (appli lancée depuis le DMG puis éjecté,
+        // appli remplacée pendant qu'elle tournait) : on le cherche de nouveau.
+        if self.tools.as_ref().is_some_and(|t| !t.ffmpeg.is_file() || !t.ffprobe.is_file()) {
+            self.tools = Tools::locate().ok();
+        }
         let Some(tools) = self.tools.clone() else { return };
         self.player = None;
         self.shot_thumbs = None;
@@ -309,8 +314,8 @@ impl App {
             for r in reports.iter_mut() {
                 report::add_thumbnails(&tools, r);
             }
-            // Un rapport déjà présent dans le dossier n'est pas écrasé : « inspecto_report 2 »…
-            let stem = report::free_stem(&dir, "inspecto_report", formats);
+            // Nom : fichier analysé, date et heure ; un rapport déjà présent n'est pas écrasé (« … 2 »).
+            let stem = report::free_stem(&dir, &report::default_stem(&reports), formats);
             let res = report::write_all(&reports, &dir, &stem, formats);
             let mut s = shared.lock().unwrap();
             s.saving = false;
@@ -1079,7 +1084,10 @@ impl App {
                                         badge(ui, l, c);
                                     }
                                     None if analysing && i == cur => {
-                                        ui.label(RichText::new(format!("{:.0} %", prog * 100.0)).font(mono(11.0)).color(BLUE));
+                                        // Lectures finies : l'étape en cours plutôt qu'un 100 % muet.
+                                        let stage = self.control.stage();
+                                        let text = if prog >= 0.999 && !stage.is_empty() { format!("{}…", t(lang, stage)) } else { format!("{:.0} %", prog * 100.0) };
+                                        ui.label(RichText::new(text).font(mono(11.0)).color(BLUE));
                                     }
                                     None => {}
                                 }

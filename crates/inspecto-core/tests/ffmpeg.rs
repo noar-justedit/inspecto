@@ -241,6 +241,24 @@ fn variation_de_letterbox() {
     assert!(!run(&t, &ok, &master()).events.iter().any(|e| e.check == "letterbox"));
 }
 
+/// Détecteur temporel (méthode 11.4) de bout en bout : un arrêt de 19 copies dans un plan qui
+/// bouge est un seul « Freeze » (avertissement) ; le reste du plan ne donne rien. `loop` rend les
+/// images 49 à 68 identiques (vérifié avec framemd5) : les copies sont 50 à 68.
+#[test]
+fn arret_sur_image_de_bout_en_bout() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let vf = "testsrc2=s=1280x720:r=25:d=4,loop=loop=19:size=1:start=50,format=yuv420p";
+    let f = make(&t, &dir, "freeze.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1"]);
+    let r = run(&t, &f, &master());
+    let temporal: Vec<_> = r.events.iter().filter(|e| e.check.starts_with("temporal.")).collect();
+    assert_eq!(temporal.len(), 1, "{temporal:?}");
+    let e = temporal[0];
+    assert_eq!(e.check, "temporal.hold");
+    assert_eq!(e.severity, inspecto_core::event::Severity::Warning);
+    assert_eq!((e.start_frame, e.end_frame), (50, 68), "{e:?}");
+}
+
 /// Zone non noire image par image en 1080p, après une amorce noire : les barres sont lues sur la
 /// bonne image, et un bord sombre (Y=28) n'est pas pris pour une barre.
 #[test]
@@ -250,7 +268,7 @@ fn zone_active_apres_amorce_noire() {
     let vf = "testsrc2=s=1920x1080:r=25:d=1,drawbox=x=0:y=0:w=iw:h=100:color=0x1c1c1c:t=fill,drawbox=x=0:y=960:w=iw:h=120:color=black:t=fill,format=yuv420p,lutyuv=y='if(between(val,26,30),28,val)',fade=in:st=0:d=0.4:color=black";
     let f = make(&t, &dir, "am.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1", "-color_range", "tv"]);
     let m = inspecto_core::probe::probe(&t, &f).unwrap();
-    let st = inspecto_core::stats::measure(&t, &f, &m.container, &m.video[0], &Control::new(), &inspecto_core::control::Meter::new(1.0)).unwrap();
+    let st = inspecto_core::stats::measure(&t, &f, &m.container, &m.video[0], &Control::new(), &inspecto_core::control::Meter::new(1.0), false).unwrap();
     assert_eq!(st.len(), 25);
     assert!(st[0].crop.is_none(), "{:?}", st[0].crop);
     // Fin du fondu : barre du bas de 120 px, le bord sombre du haut compte comme image.

@@ -46,9 +46,9 @@ pub const CATALOG: &[CheckDef] = &[
     c("stream", "File", "Bitrate and frame types", "Débit et types d'image", "Bitrate second by second, and I/P/B frame types for long-GOP codecs.", "Débit seconde par seconde, et types d'image I/P/B pour les codecs à GOP.", false, true, true),
     c("spec", "File", "Delivery specification", "Spécifications de livraison", "Compares the file with the delivery spec of the profile: container, picture format, codec, audio layout.", "Compare le fichier à la spec de livraison du profil : conteneur, format d'image, codec, pistes audio.", false, false, false),
     c("timecode", "File", "Timecode consistency", "Cohérence du timecode", "Missing or invalid start timecode, drop-frame mismatch, duplicate files.", "TC de départ absent ou invalide, drop-frame incohérent, fichiers en double.", false, true, true),
-    c("temporal", "Motion", "Repeated frames, freezes, cadence", "Images répétées, figées, cadence", "Frames identical to the previous one: freezes, 24-in-25 cadence, retimes.", "Images identiques à la précédente : arrêts sur image, cadence 24 dans 25, retimes.", false, true, true),
-    c("single", "Motion", "Isolated frames and flashes", "Images isolées et flashs", "One frame unlike both neighbours: black, white, flat colour or foreign.", "Une image différente de ses deux voisines : noire, blanche, unie ou étrangère.", false, true, true),
-    c("dropped", "Motion", "Dropped frames at regular intervals", "Images sautées à intervalle régulier", "Motion jumps at a steady interval, typical of 30 fps material in 25 fps.", "Sauts de mouvement réguliers, typiques d'un 30 i/s posé en 25.", true, true, true),
+    c("temporal", "Motion", "Repeated frames, freezes, cadence", "Images répétées, figées, cadence", "Frames that repeat the previous one: freezes, cadences, posterization, retimes. Fixed thresholds (method of Manuel López, v11.4).", "Images qui répètent la précédente : arrêts sur image, cadences, posterisation, retimes. Seuils fixes (méthode de Manuel López, v11.4).", false, true, true),
+    c("single", "Motion", "Isolated frames and flashes", "Images isolées et flashs", "A short black or dark uniform insert, or an isolated bright flash.", "Un noir court ou une image sombre unie insérés, ou un flash isolé.", false, true, true),
+    c("dropped", "Motion", "Dropped frames at regular intervals", "Images sautées à intervalle régulier", "Motion peaks at a steady interval, typical of 30 fps material in 25 fps (or 25 in 24).", "Pics de mouvement réguliers, typiques d'un 30 i/s posé en 25 (ou 25 en 24).", true, true, true),
     c("interlace", "Motion", "Interlacing", "Entrelacement", "Combing in a progressive file, or a field order that does not match.", "Effet de peigne dans un fichier progressif, ou ordre de trames incohérent.", false, true, true),
     c("levels", "Picture", "Crushed blacks, clipped whites", "Noirs bouchés, blancs brûlés", "Large areas stuck at black or at peak white for a second or more.", "Grandes zones bloquées au noir ou au blanc pendant au moins une seconde.", false, true, true),
     c("legal", "Picture", "Broadcast legal range", "Plage légale broadcast", "Pixels outside 16-235 beyond the EBU R103 tolerance.", "Pixels hors 16-235 au-delà de la tolérance EBU R103.", false, false, true),
@@ -136,12 +136,6 @@ use Step::{Add, Mul};
 
 /// Tous les réglages, dans l'ordre d'affichage.
 pub const PARAMS: &[ParamDef] = &[
-    pd("temporal.tolerance", "temporal", "Difference tolerance", "Tolérance de différence", "%", 0, (10.0, 1000.0), (100.0, 100.0), Higher, Mul(1.5)),
-    pd("temporal.hold_frames", "temporal", "Minimum hold", "Arrêt sur image minimal", "frames", 0, (2.0, 250.0), (5.0, 5.0), Lower, Mul(1.5)),
-    pd("single.cut_factor", "single", "Contrast with neighbours", "Écart avec les voisines", "×", 2, (1.0, 10.0), (1.75, 1.75), Lower, Mul(1.25)),
-    pd("single.dark_luma", "single", "Black frame up to", "Image noire jusqu'à", "luma", 0, (0.0, 64.0), (8.0, 8.0), Higher, Add(4.0)),
-    pd("single.bright_luma", "single", "White frame from", "Image blanche à partir de", "luma", 0, (128.0, 255.0), (220.0, 220.0), Lower, Add(10.0)),
-    pd("dropped.spike_factor", "dropped", "Jump above local median", "Saut au-dessus de la médiane", "×", 2, (1.05, 10.0), (1.5, 1.5), Lower, Mul(1.2)),
     pd("interlace.ratio", "interlace", "Frames with combing", "Images avec effet de peigne", "%", 0, (1.0, 100.0), (30.0, 30.0), Lower, Mul(1.5)),
     pd("levels.min_s", "levels", "Minimum duration", "Durée minimale", "s", 2, (0.04, 60.0), (1.0, 0.2), Lower, Mul(2.0)),
     pd("legal.ratio", "legal", "Pixels out of range", "Pixels hors plage", "%", 2, (0.01, 100.0), (1.0, 1.0), Lower, Mul(2.0)),
@@ -152,7 +146,7 @@ pub const PARAMS: &[ParamDef] = &[
     pd("gamut.min_s", "gamut", "Minimum duration", "Durée minimale", "s", 2, (0.04, 60.0), (1.0, 0.2), Lower, Mul(2.0)),
     pd("bw.min_s", "bw", "Minimum duration", "Durée minimale", "s", 2, (0.04, 60.0), (1.0, 1.0), Lower, Mul(2.0)),
     pd("vrep.ratio", "vrep", "Repeated lines from", "Lignes répétées à partir de", "%", 0, (5.0, 94.0), (40.0, 40.0), Lower, Mul(1.3)),
-    pd("sharpness.drop", "sharpness", "Soft below", "Mou en dessous de", "%", 0, (5.0, 95.0), (45.0, 45.0), Higher, Mul(1.3)),
+    pd("sharpness.drop", "sharpness", "Soft below", "Mou en dessous de", "%", 0, (5.0, 95.0), (25.0, 25.0), Higher, Mul(1.3)),
     pd("sharpness.min_s", "sharpness", "Minimum duration", "Durée minimale", "s", 1, (0.5, 60.0), (3.0, 3.0), Lower, Mul(2.0)),
     // Mesuré sur une photo réduite en 1080p : nette 1,48 ; flou de 1,5 px 0,22 ; 2,5 px 0,05 (0,10
     // avec du grain) ; 4 px 0,015 (0,09 avec du grain). 0,12 : seulement les plans franchement mous.
@@ -230,7 +224,7 @@ impl ParamDef {
 /// sert trois contrôles ; les autres détecteurs portent déjà l'identifiant du catalogue).
 pub fn check_of(event_check: &str) -> &str {
     match event_check {
-        "temporal.single_frame" | "temporal.micro_shot" => "single",
+        "temporal.single_frame" => "single",
         "temporal.dropped_cadence" => "dropped",
         c if c.starts_with("temporal.") => "temporal",
         c => c,

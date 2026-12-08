@@ -132,7 +132,8 @@ pub fn probe(tools: &Tools, path: &Path) -> anyhow::Result<MediaInfo> {
     let out = crate::tools::command(&tools.ffprobe)
         .args(["-v", "error", "-show_format", "-show_streams", "-of", "json"])
         .arg(path)
-        .output()?;
+        .output()
+        .map_err(|e| anyhow::anyhow!("ffprobe could not be started: {} ({e})", tools.ffprobe.display()))?;
     if !out.status.success() {
         anyhow::bail!("ffprobe : {}", String::from_utf8_lossy(&out.stderr).trim());
     }

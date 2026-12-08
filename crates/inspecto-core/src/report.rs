@@ -112,6 +112,22 @@ pub fn to_csv(reports: &[FileReport]) -> String {
 
 /// Date et heure UTC au format ISO, sans dépendance externe.
 pub fn now_iso() -> String {
+    let (y, m, d, h, mi) = utc_now();
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02} UTC")
+}
+
+/// Nom de rapport par défaut : fichier analysé (le premier, « +N » pour un lot) et date et heure
+/// UTC de l'analyse, ex. `inspecto_TheHive_20261208-1430`.
+pub fn default_stem(reports: &[FileReport]) -> String {
+    let (y, m, d, h, mi) = utc_now();
+    let first = reports.first().map(|r| std::path::Path::new(&r.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_default();
+    // Caractères refusés par Windows ou gênants dans un nom de fichier : remplacés.
+    let clean: String = first.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let more = if reports.len() > 1 { format!("+{}", reports.len() - 1) } else { String::new() };
+    format!("inspecto_{clean}{more}_{y:04}{m:02}{d:02}-{h:02}{mi:02}")
+}
+
+fn utc_now() -> (i64, i64, i64, i64, i64) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -126,7 +142,7 @@ pub fn now_iso() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+    (y, m, d, rem / 3600, rem % 3600 / 60)
 }
 
 fn esc(s: &str) -> String {
@@ -276,7 +292,7 @@ pub fn to_html(reports: &[FileReport]) -> String {
                 }
             }
             if let Some(sh) = r.sharpness {
-                kv("Sharpness score", format!("{sh:.0}"));
+                kv("Sharpness score", format!("{sh:.3}"));
             }
             if let Some(c) = &r.compare {
                 kv("vs source", format!("PSNR {:.1} dB (min {:.1}), SSIM {:.4}", c.psnr_y_avg, c.psnr_y_min, c.ssim_avg));

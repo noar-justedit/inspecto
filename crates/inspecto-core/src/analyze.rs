@@ -6,7 +6,7 @@ use crate::audio::{self, ChannelSummary, Loudness, Waveform};
 use crate::borders::BorderAnalyzer;
 use crate::compare::{self, CompareSummary};
 use crate::event::{Event, Severity, TcCtx};
-use crate::frames::{self, AreaScaler};
+use crate::frames;
 use crate::probe::{self, MediaInfo};
 use crate::profile::{check_of, Profile, ProfileKind};
 use crate::sharpness::{self, SharpnessAnalyzer};
@@ -336,19 +336,16 @@ fn run(
         if let (Some(v), true) = (&video, need_luma) {
             hs.push(s.spawn(|| {
                 let (w, h) = (v.width as usize, v.height as usize);
-                let st = temporal::Settings::for_profile(&v.codec, p);
-                let scaler = AreaScaler::new(w, h, temporal::SMALL_W, temporal::SMALL_H);
-                let mut ta = TemporalAnalyzer::new(&st);
+                let sar = v.sar.split_once(':').and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0);
+                let mut ta = TemporalAnalyzer::new(w, h, sar);
                 let mut ba = BorderAnalyzer::default();
                 let mut sa = SharpnessAnalyzer::default();
-                let mut small = Vec::new();
                 let (b_on, s_on) = (p.on("borders"), p.on("sharpness") || p.on("upscale"));
                 let face_tx = face_tx;
                 let fk = faces::FaceAnalyzer::factor(w);
                 let r = frames::for_each_gray_frame(tools, path, container, v, ctl, |n, luma| {
                     let f = n as i64;
-                    scaler.scale(luma, &mut small);
-                    ta.push_frame(&small, temporal::frame_hash(luma));
+                    ta.push(luma);
                     if b_on && BorderAnalyzer::wants(f) {
                         ba.push(f, luma, w, h);
                     }
@@ -366,12 +363,15 @@ fn run(
                     }
                 });
                 luma_m.done();
-                *luma_out.lock().unwrap() = Some((r, ta, ba, sa, st));
+                *luma_out.lock().unwrap() = Some((r, ta, ba, sa));
             }));
         }
         if let (Some(v), true) = (&video, need_stats) {
             hs.push(s.spawn(|| {
-                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, ctl, &stats_m));
+                // Entrelacement : seulement si le fichier ne se déclare pas progressif (idet est lent ; un
+                // fichier déclaré progressif mais entrelacé n'est plus signalé).
+                let idet = p.on("interlace") && v.field_order != "progressive";
+                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, ctl, &stats_m, idet));
                 stats_m.done();
             }));
         }
@@ -418,9 +418,16 @@ fn run(
             }));
         }
         while hs.iter().any(|h: &std::thread::ScopedJoinHandle<()>| !h.is_finished()) {
-            progress(overall());
+            let f = overall();
+            progress(f);
+            // Lectures finies : dire ce qui tourne encore plutôt que rester muet à 100 %.
+            if f >= 0.999 {
+                // Le fil des visages est le premier lancé (hs[0]).
+                ctl.set_stage(if faces_on && !hs[0].is_finished() { "Face detection" } else if p.on("compare") && reference.is_some() { "Comparison with the source" } else { "Finishing the measurements" });
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        ctl.set_stage("Classifying the results");
     });
     if ctl.cancelled() {
         anyhow::bail!("cancelled");
@@ -442,7 +449,7 @@ fn run(
     let mut analyzer = None;
     match luma_out.into_inner().unwrap() {
         Some((Err(e), ..)) => events.push(not_run("Picture decoding", &e)),
-        Some((Ok(r), ta, ba, sa, st)) => {
+        Some((Ok(r), ta, ba, sa)) => {
             report.decoded_frames = r.frames;
             report.decode_errors = r.errors.clone();
             if p.on("decode") {
@@ -466,7 +473,7 @@ fn run(
             if r.frames == 0 {
                 events.push(ctx.whole("decode", Severity::Error, "No picture decoded", "the picture checks verified nothing"));
             }
-            let tr = temporal::analyze(&ta, &st, rate, base, start);
+            let tr = temporal::analyze(&ta, base, start);
             report.shots = tr.shot_count;
             report.shot_list = tr.shots.clone();
             for e in tr.events {

@@ -5,6 +5,10 @@
 
 use crate::draw::*;
 use crate::i18n::{t, Lang};
+
+/// Plans impairs : un cran plus clair que le fond surélevé (bloc) ou que le creux (piste Image).
+const SHOT_ALT: egui::Color32 = egui::Color32::from_rgb(0x26, 0x29, 0x32);
+const SHOT_ALT_LANE: egui::Color32 = egui::Color32::from_rgb(0x13, 0x15, 0x1b);
 use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use inspecto_core::analyze::FileReport;
 use inspecto_core::event::TcCtx;
@@ -221,6 +225,17 @@ pub fn show(
     let mut y = rect.top();
     let lr = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + pic_h));
     p.rect_filled(lr, CornerRadius::same(8), INS);
+    // Un plan sur deux légèrement éclairci dans la piste Image : on voit à quel plan appartient
+    // un défaut et où sont les coupes (groupement par fond, pas de filet).
+    {
+        let clip = p.with_clip_rect(lr.intersect(p.clip_rect()));
+        for (a, b) in shots.iter().skip(1).step_by(2) {
+            let (xa, xb) = (fx(*a as f64).max(x0), fx((*b + 1) as f64).min(x1));
+            if xb > xa {
+                clip.rect_filled(Rect::from_min_max(Pos2::new(xa, lr.top()), Pos2::new(xb, lr.bottom())), CornerRadius::ZERO, SHOT_ALT_LANE);
+            }
+        }
+    }
     p.text(Pos2::new(rect.left(), lr.center().y), Align2::LEFT_CENTER, t(lang, "Picture"), egui::FontId::proportional(11.5), TEXT3);
     lanes.push(lr);
     y += pic_h + gap_track;
@@ -237,12 +252,19 @@ pub fn show(
                 continue;
             }
             let blk = Rect::from_min_max(Pos2::new(xa, sl.top()), Pos2::new(xb, sl.bottom()));
-            clip.rect_filled(blk, CornerRadius::same(4), RAISE);
+            // Plans en gris alternés, comme les plans d'une timeline de montage.
+            clip.rect_filled(blk, CornerRadius::same(4), if k % 2 == 0 { RAISE } else { SHOT_ALT });
             if let Some(Some(tex)) = thumbs.get(k) {
                 let img = Rect::from_min_size(blk.min, Vec2::new(thumb_w, shot_h));
                 clip.with_clip_rect(blk.intersect(sl)).image(*tex, img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
             }
-            if xb - xa > thumb_w + 30.0 {
+            // Numéro et durée du plan (secondes:images), s'il y a la place.
+            let len = b - a + 1;
+            let fps = ctx.rate.round().max(1.0) as i64;
+            let label = format!("{}  {}:{:02}", k + 1, len / fps, len % fps);
+            if xb - xa > thumb_w + 64.0 {
+                clip.text(Pos2::new(xa + thumb_w + 6.0, blk.bottom() - 4.0), Align2::LEFT_BOTTOM, label, mono(10.5), TEXT2);
+            } else if xb - xa > thumb_w + 22.0 {
                 clip.text(Pos2::new(xa + thumb_w + 6.0, blk.bottom() - 4.0), Align2::LEFT_BOTTOM, format!("{}", k + 1), mono(10.5), TEXT3);
             }
         }

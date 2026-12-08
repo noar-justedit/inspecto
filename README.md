@@ -18,7 +18,7 @@ Every check can be turned on or off, and tuned, before the analysis.
 | Group | Checks |
 |---|---|
 | File | decoding errors and truncated files, bitrate per second, I/P/B frame types, timecode consistency, duplicate files, delivery specification |
-| Motion | repeated frames, freezes, cadence (24 in 25, retimes), isolated black / white / foreign frames, very short shots, dropped frames at regular intervals*, interlacing and field order |
+| Motion | repeated frames, freezes, cadence (24 in 25, retimes), posterization, short black or dark inserts, flashes, dropped frames at regular intervals*, interlacing and field order (only for files not flagged as progressive) |
 | Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, soft face*, upscaled picture* |
 | Audio | peaks, clipping, DC offset, silence and muted tracks, dropouts, stereo phase, true peak, loudness against a standard (integrated, short-term, LRA), test tone |
 | Reference | PSNR and SSIM against a source file |
@@ -38,8 +38,9 @@ Add clips with Browse (or Add folder, or drag and drop), then Analyze. Select a 
 - zoom: Cmd + wheel (Ctrl + wheel on Windows), Cmd + / Cmd − / Cmd 0, or the − + FIT 1:1 buttons; drag the zoomed picture to pan;
 - transport: IN, previous issue, previous frame, play, next frame, next issue, OUT, loop between IN and OUT;
 - below: the selected issue with its detail, and the full media information;
-- the timeline shows the picture issues, the shots found by the analysis (one thumbnail per
-  shot; click a shot to go to its first frame) and one line per audio channel (A1 L, A1 R, A2…),
+- the timeline shows the picture issues, the shots found by the analysis (one block per shot,
+  in alternating greys like an editing timeline, with its thumbnail, number and length; the
+  Picture line is shaded the same way; click a shot to go to its first frame) and one line per audio channel (A1 L, A1 R, A2…),
   with every issue at its timecode; click an issue, or anywhere inside its duration, to select
   it. The same zoom shortcuts and buttons work on the timeline when the pointer is over it;
 - **analysis range**: Range in and Range out (timeline, top right) set the part of the file that
@@ -64,7 +65,8 @@ verdict, appears as ignored in the report, and is remembered when the file is an
 ## Checks and settings
 
 Each check has a switch; each group has one too. The arrow of a check opens its settings: a
-sensitivity (Low, Normal, High) or exact values. A group switch is on as soon as one of its
+sensitivity (Low, Normal, High) or exact values. The repeated-frame checks have no settings:
+their thresholds are fixed (see Credits). A group switch is on as soon as one of its
 checks is on (the counter says how many); click it to turn the whole group off, or on.
 
 **Presets.** At the bottom of the Checks column: **Load** a saved preset (the cross deletes it),
@@ -100,8 +102,9 @@ The interface is in English; French is in Settings (gear button, top right).
 
 ![PDF report](docs/screenshots/report_pdf.png)
 
-The files are named `inspecto_report.*`; if the folder already holds a report, the new one is
-named `inspecto_report 2`, and so on. The HTML report contains images of your media.
+The files are named after the analysed file and the date and time of the save (UTC), for
+example `inspecto_TheHive_20261208-1430.*` (`+3` after the name for a batch of four files); if
+the folder already holds a report with that name, the new one is named `… 2`, and so on. The HTML report contains images of your media.
 
 ## Command line
 
@@ -166,8 +169,13 @@ inspecto ships: `INSPECTO_FFMPEG_DIR` points to it, and `INSPECTO_TEST_MAKER` to
 
 ## Credits
 
-The temporal detector (repeated frames, freezes, cadence) and the black border detector are
-ports of QC scripts written by Manuel López (DigitalFrozen), who also suggested the project.
+The temporal detector (repeated frames, freezes, cadence, posterization, dropped frames) and the
+black border detector are ports of QC scripts written by Manuel López (DigitalFrozen), who also
+suggested the project. Since 0.6.0 the temporal detector follows his method v11.4: a nearly
+identical pair of frames only counts as a repeat when it stands out clearly from the
+neighbouring frames of the same shot, or when a regular pattern confirms it, so that slow
+natural motion is not reported. He validated it on a finished feature film and on a master with
+known defects.
 
 ## Licence
 

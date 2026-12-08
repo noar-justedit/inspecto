@@ -19,8 +19,8 @@ const USAGE: &str = "usage: inspecto [options] <files or folders>...
   --format <list>           report formats, comma separated: html,json,csv,pdf (default html,json,csv)
   --reference <file>        source file for the 'compare' check
   --out <folder>            report folder (default: current folder)
-  --name <stem>             report file name (default: inspecto_report; an existing report
-                            with that name is replaced)
+  --name <stem>             report file name (default: inspecto_<file>_<UTC date-time>;
+                            an existing report with that name is replaced)
   --no-thumbnails           skip event thumbnails
   --dump-sharpness          also write the sharpness of every measured frame, area by area
                             (<report name>_sharpness_<file>.csv: numbers only, no picture)
@@ -63,7 +63,7 @@ fn run() -> anyhow::Result<i32> {
     let mut formats = report::Formats::default();
     let mut reference: Option<PathBuf> = None;
     let mut out = PathBuf::from(".");
-    let mut name = "inspecto_report".to_string();
+    let mut name: Option<String> = None;
     let mut thumbs = true;
     let mut dump = false;
     let mut inputs = Vec::new();
@@ -142,7 +142,7 @@ fn run() -> anyhow::Result<i32> {
             }
             "--reference" => reference = Some(path_value(&mut args, &a)?),
             "--out" => out = path_value(&mut args, &a)?,
-            "--name" => name = value(&mut args, &a)?,
+            "--name" => name = Some(value(&mut args, &a)?),
             "--no-thumbnails" => thumbs = false,
             "--dump-sharpness" => dump = true,
             "--list-checks" => {
@@ -211,7 +211,7 @@ fn run() -> anyhow::Result<i32> {
         if let Some(csv) = &r.sharpness_dump {
             let stem = std::path::Path::new(&r.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let csv_only = report::Formats { html: false, json: false, csv: true, pdf: false };
-            let p = out.join(format!("{}.csv", report::free_stem(&out, &format!("{name}_sharpness_{stem}"), csv_only)));
+            let p = out.join(format!("{}.csv", report::free_stem(&out, &format!("{}_sharpness_{stem}", name.as_deref().unwrap_or("inspecto")), csv_only)));
             // Une mesure qui ne s'écrit pas ne doit pas faire perdre l'analyse du lot.
             match p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&p, csv)) {
                 Ok(()) => eprintln!("sharpness: {}", p.display()),
@@ -226,6 +226,7 @@ fn run() -> anyhow::Result<i32> {
             report::add_thumbnails(&tools, r);
         }
     }
+    let name = name.unwrap_or_else(|| report::default_stem(&reports));
     for p in report::write_all(&reports, &out, &name, formats)? {
         eprintln!("report: {}", p.display());
     }

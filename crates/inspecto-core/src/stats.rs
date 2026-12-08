@@ -130,20 +130,22 @@ fn gamut(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> (f64, f64)
 }
 
 /// Lance la passe et renvoie une mesure par image. Une passe qui échoue est une erreur :
-/// elle ne doit jamais passer pour « aucun défaut ».
-pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Vec<FrameStats>> {
+/// elle ne doit jamais passer pour « aucun défaut ». `idet` : détection d'entrelacement (lente,
+/// environ 5 fois la durée de la passe sur un long métrage).
+pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, ctl: &Control, meter: &crate::control::Meter, idet: bool) -> anyhow::Result<Vec<FrameStats>> {
     anyhow::ensure!(v.width > 0 && v.height > 0, "video stream without dimensions");
     let tmp = crate::tools::TempDir::new("stats")?;
     let mf = measure_format(v);
     let (w4, h4) = (((v.width / 4).max(2) & !1) as usize, ((v.height / 4).max(2) & !1) as usize);
     let graph = format!(
         "[0:{idx}]{pre}split=4[a][b][r][c];\
-         [a]signalstats=stat=tout+vrep+brng,idet,metadata=mode=print:file=stats.txt[ao];\
+         [a]signalstats=stat=tout+vrep+brng{idet},metadata=mode=print:file=stats.txt[ao];\
          [r]extractplanes=y,{rows},bbox=min_val={lim},metadata=mode=print:file=rows.txt[ro];\
          [c]extractplanes=y,{cols},bbox=min_val={lim},metadata=mode=print:file=cols.txt[co];\
          [b]scale={w4}:{h4}:flags=area,format=yuv444p16le[bo]",
         idx = v.index,
         pre = mf.convert,
+        idet = if idet { ",idet" } else { "" },
         lim = active_min_val(mf.depth),
         rows = area_steps(v.width as usize, true),
         cols = area_steps(v.height as usize, false),

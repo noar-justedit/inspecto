@@ -1,318 +1,236 @@
-//! Anomalies temporelles : images répétées, holds, cadence, images isolées, micro-plans.
+//! Anomalies temporelles : images répétées, arrêts sur image, cadences, posterisation, images
+//! retirées à intervalle régulier, noir et images isolées.
 //!
-//! Portage fidèle du script de Manuel López « QC_RepeatedFrames_GOP_MAD v8.3 » (PowerShell).
-//! Principe : chaque image est réduite à 64x36 en gris ; on compare chaque image à la précédente
-//! par l'écart moyen absolu (MAD) et la part de pixels qui changent. Les répétitions sont
-//! regroupées par plan, puis classées (cadence régulière, hold, isolée).
+//! Portage du script de Manuel López « QC_RepeatedFrames_GOP_MAD v11.4 » (DigitalFrozen,
+//! déc. 2026), validé par lui sur un long métrage propre (The Hive) et sur un master à défauts
+//! (QC_TEST_MASTER). Ses seuils sont fixes : pas de réglage de sensibilité.
+//!
+//! Principe :
+//! - chaque image est réduite en gris à 256 px de large (proportions d'affichage gardées) pour
+//!   décider des répétitions, et à 64 × 36 pour le découpage en plans, les motifs périodiques,
+//!   le noir et les images isolées ;
+//! - une paire d'images est candidate si elle diffère très peu (écart moyen, pire case de 6 × 6,
+//!   part de pixels qui changent) ;
+//! - une candidate n'est retenue que si elle forme un creux net par rapport aux images voisines
+//!   du même plan, si un motif régulier d'au moins 8 cycles la confirme, ou si un bloc cohérent
+//!   se détache de ses deux côtés. Une différence faible seule ne suffit jamais : dans un plan
+//!   lent, deux images voisines peuvent presque se ressembler sans être une répétition ;
+//! - on ne compare jamais à travers une coupe.
 
 use crate::event::{Event, Severity};
+use crate::frames::AreaScaler;
 use crate::timecode::TcBase;
-use std::collections::{HashMap, HashSet};
 
+/// Largeur de l'image de décision.
+pub const MAIN_W: usize = 256;
+/// Image réduite historique (plans, motifs, noir).
 pub const SMALL_W: usize = 64;
 pub const SMALL_H: usize = 36;
+const TILE: usize = 6;
 
-/// Réglages d'un profil de matériau. Valeurs reprises du script d'origine.
-#[derive(Clone, Debug)]
-pub struct Settings {
-    pub threshold: f64,
-    pub pixel_diff_delta: i32,
-    pub max_changed_ratio: f64,
-    pub weak_cadence_mad_factor: f64,
-    pub min_shot_cut_threshold: f64,
-    pub min_shot_length: i64,
-    pub min_cut_distance: i64,
-    pub shot_peak_factor: f64,
-    pub max_cadence_seconds: f64,
-    pub micro_shot_max_frames: i64,
-    pub dark_segment_luma_max: f64,
-    pub single_dark_luma_max: f64,
-    pub single_bright_luma_min: f64,
-    pub single_frame_cut_factor: f64,
-    /// Longueur totale (source comprise) à partir de laquelle une répétition est un hold.
-    pub hold_min_frames: i64,
-    /// Répétition relative : MAD inférieure à cette fraction de la médiane locale.
-    pub relative_repeat_factor: f64,
-    /// Image sautée : MAD supérieure à ce multiple de la médiane locale, à intervalle régulier.
-    pub drop_spike_factor: f64,
+/// Décision prise sur une paire d'images (l'image et la précédente).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    NotSelected,
+    /// Proche d'une candidate, écartée par la mesure locale (gardée pour l'audit).
+    RejectedMotion,
+    /// Candidate sans preuve suffisante.
+    Uncertain,
+    Cut,
+    /// Répétition : creux net par rapport aux voisines.
+    RepeatVisual,
+    /// Idem, images réduites identiques.
+    RepeatGrayZero,
+    /// Répétition confirmée par un motif régulier.
+    RepeatPeriodic,
+    /// Répétition dans un bloc cohérent qui se détache de ses voisins.
+    RepeatBlock,
 }
 
-impl Settings {
-    /// Matériau intra propre (ProRes, DNx, RAW) : profil « R / CLEAN » du script.
-    pub fn clean() -> Self {
-        Settings {
-            threshold: 0.03,
-            pixel_diff_delta: 3,
-            max_changed_ratio: 0.005,
-            weak_cadence_mad_factor: 0.75,
-            min_shot_cut_threshold: 20.0,
-            min_shot_length: 6,
-            min_cut_distance: 12,
-            shot_peak_factor: 1.35,
-            max_cadence_seconds: 2.0,
-            micro_shot_max_frames: 3,
-            dark_segment_luma_max: 12.0,
-            single_dark_luma_max: 8.0,
-            single_bright_luma_min: 220.0,
-            single_frame_cut_factor: 1.75,
-            hold_min_frames: 5,
-            relative_repeat_factor: 0.25,
-            drop_spike_factor: 1.5,
-        }
+impl Status {
+    pub fn is_repeat(self) -> bool {
+        matches!(self, Status::RepeatVisual | Status::RepeatGrayZero | Status::RepeatPeriodic | Status::RepeatBlock)
     }
-
-    /// Matériau à GOP long (H.264, H.265, XAVC-L) : profil « G / GOP » du script.
-    pub fn gop() -> Self {
-        Settings { threshold: 0.12, max_changed_ratio: 0.02, ..Self::clean() }
-    }
-
-    pub fn for_codec(codec: &str) -> Self {
-        match codec {
-            "h264" | "hevc" | "mpeg2video" | "mpeg4" | "vp9" | "av1" => Self::gop(),
-            _ => Self::clean(),
-        }
-    }
-
-    /// Réglages du matériau, ajustés par ceux du profil (voir `profile::PARAMS`).
-    pub fn for_profile(codec: &str, p: &crate::profile::Profile) -> Self {
-        let base = Self::for_codec(codec);
-        let tol = p.v("temporal.tolerance") / 100.0;
-        Settings {
-            threshold: base.threshold * tol,
-            max_changed_ratio: base.max_changed_ratio * tol,
-            hold_min_frames: p.v("temporal.hold_frames").round() as i64,
-            single_frame_cut_factor: p.v("single.cut_factor"),
-            single_dark_luma_max: p.v("single.dark_luma"),
-            single_bright_luma_min: p.v("single.bright_luma"),
-            drop_spike_factor: p.v("dropped.spike_factor"),
-            ..base
+    /// Nom utilisé dans les fichiers de Manuel (`repeat_status`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::NotSelected => "not-selected",
+            Status::RejectedMotion => "rejected-motion",
+            Status::Uncertain => "uncertain",
+            Status::Cut => "cut",
+            Status::RepeatVisual => "repeat-visual",
+            Status::RepeatGrayZero => "repeat-gray-zero",
+            Status::RepeatPeriodic => "repeat-periodic",
+            Status::RepeatBlock => "repeat-block",
         }
     }
 }
 
+/// Mesures d'une paire d'images (image i+1 comparée à l'image i), sur l'image de 256 px.
 #[derive(Clone, Copy, Debug)]
-struct Diff {
-    mad: f64,
-    ratio: f64,
+pub struct Pair {
+    pub mad: f64,
+    /// Pire case de 6 × 6 (écart moyen).
+    pub local: f64,
+    /// Part des pixels qui changent d'au moins 3.
+    pub changed: f64,
+    pub cut: bool,
+    pub candidate: bool,
+    pub status: Status,
+    pub context_median: f64,
+    pub context_count: usize,
 }
 
-/// Accumule les images réduites au fil du décodage, puis analyse.
+impl Pair {
+    pub fn new(mad: f64, local: f64, changed: f64) -> Self {
+        Pair { mad, local, changed, cut: false, candidate: false, status: Status::NotSelected, context_median: 0.0, context_count: 0 }
+    }
+    fn block_base(&self) -> bool {
+        self.mad <= 0.60 && self.local <= 2.25 && self.changed <= 0.002 && !self.cut
+    }
+}
+
+/// Image réduite 64 × 36 : moyenne, maximum, noir, uni sombre.
+#[derive(Clone, Copy, Debug, Default)]
+struct Small {
+    luma: f64,
+    max: u8,
+    black: bool,
+    flat: bool,
+}
+
+/// Accumule les mesures au fil du décodage.
 pub struct TemporalAnalyzer {
-    prev: Option<Vec<u8>>,
-    prev2: Option<Vec<u8>>,
-    /// skip[f] = MAD entre l'image f-1 et l'image f+1 (0 si indisponible).
-    skip: Vec<f64>,
-    /// Écart-type de la luminance de chaque image réduite (image unie si faible).
-    std: Vec<f64>,
-    /// diffs[k] = comparaison image k+1 / image k.
-    diffs: Vec<Diff>,
-    luma: Vec<f64>,
-    pixel_delta: i32,
-    /// Empreinte de chaque image entière (pleine résolution) ; `exact[k]` : l'image k+1 est
-    /// identique, au pixel près, à l'image k.
-    last_hash: Option<u64>,
-    exact: Vec<bool>,
+    main_scaler: AreaScaler,
+    small_scaler: AreaScaler,
+    main_h: usize,
+    prev_main: Option<Vec<u8>>,
+    prev_small: Option<Vec<u8>>,
+    main: Vec<u8>,
+    small: Vec<u8>,
+    /// pairs[i] : image i+1 comparée à l'image i.
+    pairs: Vec<Pair>,
+    /// legacy[i] : écart moyen 64 × 36 entre l'image i+1 et l'image i.
+    legacy: Vec<f64>,
+    frames: Vec<Small>,
 }
 
-/// Empreinte rapide d'une image (égalité exacte, pas cryptographique).
-pub fn frame_hash(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ data.len() as u64;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let x = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
-    }
-    for &b in chunks.remainder() {
-        h = (h ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    h
+/// Hauteur de l'image de décision : 256 px de large, proportions d'affichage (rapport de pixel
+/// compris), arrondie à l'entier.
+pub fn main_height(w: usize, h: usize, sar: f64) -> usize {
+    let dar = w as f64 * sar / h.max(1) as f64;
+    ((MAIN_W as f64 / dar).round() as usize).clamp(2, 2048)
 }
 
 impl TemporalAnalyzer {
-    pub fn new(settings: &Settings) -> Self {
-        TemporalAnalyzer { prev: None, prev2: None, skip: Vec::new(), std: Vec::new(), diffs: Vec::new(), luma: Vec::new(), pixel_delta: settings.pixel_diff_delta, last_hash: None, exact: Vec::new() }
-    }
-
-    /// Ajoute une image réduite ; l'empreinte exacte est celle de l'image réduite (tests).
-    pub fn push(&mut self, small: &[u8]) {
-        self.push_frame(small, frame_hash(small));
-    }
-
-    /// Ajoute une image : sa version réduite et l'empreinte de l'image entière.
-    pub fn push_frame(&mut self, small: &[u8], full_hash: u64) {
-        if let Some(h) = self.last_hash {
-            self.exact.push(h == full_hash);
+    pub fn new(src_w: usize, src_h: usize, sar: f64) -> Self {
+        let main_h = main_height(src_w, src_h, sar);
+        TemporalAnalyzer {
+            main_scaler: AreaScaler::new(src_w, src_h, MAIN_W, main_h),
+            // La petite image est tirée de celle de 256 px (même moyenne de surface, bien moins
+            // de calcul que depuis la pleine résolution).
+            small_scaler: AreaScaler::new(MAIN_W, main_h, SMALL_W, SMALL_H),
+            main_h,
+            prev_main: None,
+            prev_small: None,
+            main: Vec::new(),
+            small: Vec::new(),
+            pairs: Vec::new(),
+            legacy: Vec::new(),
+            frames: Vec::new(),
         }
-        self.last_hash = Some(full_hash);
+    }
+
+    /// Analyseur rempli à partir de mesures déjà faites (paires 256 px, écarts 64 × 36, luminance
+    /// par image) : sert à rejouer les fichiers de mesures de Manuel pour la validation.
+    pub fn from_measures(pairs: Vec<Pair>, legacy: Vec<f64>, luma: Vec<f64>) -> Self {
+        let mut a = TemporalAnalyzer::new(MAIN_W, 144, 1.0);
+        a.frames = luma.into_iter().map(|l| Small { luma: l, max: 255, black: false, flat: false }).collect();
+        a.pairs = pairs;
+        a.legacy = legacy;
+        a
+    }
+
+    /// Ajoute une image en gris 8 bits, pleine résolution.
+    pub fn push(&mut self, luma: &[u8]) {
+        let mut main = std::mem::take(&mut self.main);
+        self.main_scaler.scale(luma, &mut main);
+        let mut small = std::mem::take(&mut self.small);
+        self.small_scaler.scale(&main, &mut small);
+        if let Some(prev) = &self.prev_main {
+            self.pairs.push(measure(&main, prev, MAIN_W, self.main_h));
+        }
         let n = small.len() as f64;
-        let mean = small.iter().map(|&v| v as f64).sum::<f64>() / n;
-        let var = small.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
-        self.luma.push(mean);
-        self.std.push(var.sqrt());
-        if let Some(p2) = &self.prev2 {
-            let sum: u64 = small.iter().zip(p2.iter()).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum();
-            self.skip.push(sum as f64 / n);
-        } else if self.prev.is_some() {
-            self.skip.push(0.0);
-        }
-        if let Some(prev) = &self.prev {
-            let mut sum = 0u64;
-            let mut changed = 0u64;
-            for (a, b) in small.iter().zip(prev.iter()) {
-                let d = (*a as i32 - *b as i32).abs();
-                sum += d as u64;
-                if d > self.pixel_delta {
-                    changed += 1;
-                }
+        let (mut sum, mut sq, mut mn, mut mx, mut above) = (0u64, 0u64, 255u8, 0u8, 0usize);
+        for &v in &small {
+            sum += v as u64;
+            sq += (v as u64) * (v as u64);
+            mn = mn.min(v);
+            mx = mx.max(v);
+            if v > 16 {
+                above += 1;
             }
-            self.diffs.push(Diff { mad: sum as f64 / n, ratio: changed as f64 / n });
         }
-        self.prev2 = self.prev.take();
-        self.prev = Some(small.to_vec());
-    }
-
-    /// MAD entre l'image f-1 et l'image f+1.
-    fn skip_mad(&self, f: i64) -> Option<f64> {
-        if f < 1 {
-            return None;
+        let mean = sum as f64 / n;
+        let var = sq as f64 / n - mean * mean;
+        self.frames.push(Small {
+            luma: mean,
+            max: mx,
+            black: mean <= 12.0 && above <= 23 && mx <= 28,
+            flat: mean > 12.0 && mean <= 22.0 && mx <= 28 && mx - mn <= 12 && var <= 4.0,
+        });
+        if let Some(prev) = &self.prev_small {
+            let sd: u64 = small.iter().zip(prev).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum();
+            self.legacy.push(sd as f64 / n);
         }
-        // skip[f] concerne l'image f (écart entre ses deux voisines), connu à l'arrivée de f+1.
-        self.skip.get(f as usize).copied().filter(|_| f as usize + 1 < self.luma.len())
-    }
-
-    /// Mesures brutes par image, pour le réglage des seuils : (image, MAD, part changée, luma).
-    pub fn dump(&self) -> Vec<(i64, f64, f64, f64)> {
-        (0..self.frame_count())
-            .map(|f| {
-                let d = if f >= 1 { self.diffs[(f - 1) as usize] } else { Diff { mad: 0.0, ratio: 0.0 } };
-                (f, d.mad, d.ratio, self.luma[f as usize])
-            })
-            .collect()
-    }
-
-    /// Médiane locale des MAD autour de f (f exclu), sur ±`half` images.
-    fn local_median(&self, f: i64, half: i64) -> f64 {
-        let v: Vec<f64> = ((f - half).max(1)..=(f + half)).filter(|&k| k != f).filter_map(|k| self.mad(k)).collect();
-        median(&v)
-    }
-
-    /// Troisième quartile des écarts autour de l'image f (sans elle).
-    fn local_upper_quartile(&self, f: i64, half: i64) -> f64 {
-        let mut v: Vec<f64> = ((f - half).max(1)..=(f + half)).filter(|&k| k != f).filter_map(|k| self.mad(k)).collect();
-        if v.is_empty() {
-            return 0.0;
-        }
-        v.sort_by(|a, b| a.total_cmp(b));
-        v[(v.len() * 3 / 4).min(v.len() - 1)]
-    }
-
-    /// Vrai si l'image `f` est identique, au pixel près, à la précédente.
-    pub fn exact_repeat(&self, f: i64) -> bool {
-        f >= 1 && self.exact.get((f - 1) as usize).copied().unwrap_or(false)
+        self.main = self.prev_main.replace(main).unwrap_or_default();
+        self.small = self.prev_small.replace(small).unwrap_or_default();
     }
 
     pub fn frame_count(&self) -> i64 {
-        self.luma.len() as i64
+        self.frames.len() as i64
     }
 
-    /// MAD entre l'image `f` et la précédente (images relatives au début du fichier).
-    pub fn mad(&self, f: i64) -> Option<f64> {
-        if f < 1 {
-            return None;
-        }
-        self.diffs.get((f - 1) as usize).map(|d| d.mad)
-    }
-
+    /// Luminance moyenne de l'image `f` (image réduite, 0-255).
     pub fn luma(&self, f: i64) -> Option<f64> {
-        self.luma.get(f as usize).copied()
+        usize::try_from(f).ok().and_then(|i| self.frames.get(i)).map(|x| x.luma)
+    }
+
+    /// Mesures par paire, pour le réglage des seuils : (image, écart moyen, pire case, part
+    /// changée, écart 64 × 36, luma).
+    pub fn dump(&self) -> Vec<(i64, f64, f64, f64, f64, f64)> {
+        self.pairs.iter().zip(&self.legacy).enumerate().map(|(i, (p, l))| (i as i64 + 1, p.mad, p.local, p.changed, *l, self.frames[i + 1].luma)).collect()
     }
 }
 
-#[derive(Clone, Debug)]
-struct Shot {
-    index: usize,
-    start: i64,
-    end: i64,
-    avg_luma: f64,
-}
-
-#[derive(Clone, Debug)]
-struct RepeatRun {
-    id: usize,
-    shot: usize,
-    start: i64,
-    end: i64,
-    total: i64,
-    max_mad: f64,
-    /// Toutes les copies sont identiques au pixel près.
-    exact: bool,
-}
-
-#[derive(Clone, Debug)]
-struct Cadence {
-    shot: usize,
-    run_len: i64,
-    run_lens: Vec<i64>,
-    interval: i64,
-    pattern: String,
-    start: i64,
-    end: i64,
-    runs: Vec<RepeatRun>,
-    max_mad: f64,
-}
-
-impl Cadence {
-    fn ids(&self) -> HashSet<usize> {
-        self.runs.iter().map(|r| r.id).collect()
-    }
-}
-
-fn peak_ok(a: &TemporalAnalyzer, f: i64, m: f64, factor: f64) -> bool {
-    let prev = a.mad(f - 1).unwrap_or(0.0);
-    let next = a.mad(f + 1).unwrap_or(0.0);
-    m >= prev * factor && m >= next * factor
-}
-
-/// Découpage en plans. `min_len` et `merge_tail` ne s'appliquent qu'au découpage principal ;
-/// le découpage brut (micro-plans) accepte des plans d'une image.
-fn build_shots(a: &TemporalAnalyzer, cut_thr: f64, min_len: Option<i64>, min_dist: i64, peak: f64) -> Vec<Shot> {
-    let last = a.frame_count() - 1;
-    let mut shots = Vec::new();
-    let mut start = 0i64;
-    let mut last_cut: Option<i64> = None;
-    for f in 1..=last {
-        let m = a.mad(f).unwrap_or(0.0);
-        if m < cut_thr || !peak_ok(a, f, m, peak) {
-            continue;
-        }
-        if let Some(ml) = min_len {
-            if f - start < ml {
-                continue;
+/// Mesures d'une paire sur l'image de 256 px : écart moyen, pire case de 6 × 6 (les cases de
+/// bord de moins de la moitié de la surface sont ignorées), part de pixels qui changent de 3 ou plus.
+fn measure(cur: &[u8], prev: &[u8], w: usize, h: usize) -> Pair {
+    let (mut total, mut c3, mut local) = (0u64, 0u64, 0.0f64);
+    for ty in (0..h).step_by(TILE) {
+        let hh = TILE.min(h - ty);
+        for tx in (0..w).step_by(TILE) {
+            let ww = TILE.min(w - tx);
+            let mut ab = 0u64;
+            for y in 0..hh {
+                let i = (ty + y) * w + tx;
+                for (a, b) in cur[i..i + ww].iter().zip(&prev[i..i + ww]) {
+                    let d = (*a as i32 - *b as i32).unsigned_abs();
+                    ab += d as u64;
+                    if d >= 3 {
+                        c3 += 1;
+                    }
+                }
+            }
+            total += ab;
+            let area = ww * hh;
+            if area * 2 >= TILE * TILE {
+                local = local.max(ab as f64 / area as f64);
             }
         }
-        if let Some(lc) = last_cut {
-            if f - lc < min_dist {
-                continue;
-            }
-        }
-        if f > start {
-            shots.push(Shot { index: shots.len() + 1, start, end: f - 1, avg_luma: 0.0 });
-            start = f;
-            last_cut = Some(f);
-        }
     }
-    if last >= start {
-        let tail = last - start + 1;
-        match (min_len, shots.last_mut()) {
-            (Some(ml), Some(prev)) if tail < ml => prev.end = last,
-            _ => shots.push(Shot { index: shots.len() + 1, start, end: last, avg_luma: 0.0 }),
-        }
-    }
-    for s in shots.iter_mut() {
-        let vals: Vec<f64> = (s.start..=s.end).filter_map(|f| a.luma(f)).collect();
-        s.avg_luma = if vals.is_empty() { 0.0 } else { vals.iter().sum::<f64>() / vals.len() as f64 };
-    }
-    shots
+    let size = (w * h) as f64;
+    Pair::new(total as f64 / size, local, c3 as f64 / size)
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -320,7 +238,7 @@ fn median(v: &[f64]) -> f64 {
         return 0.0;
     }
     let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.sort_by(|a, b| a.total_cmp(b));
     let n = s.len();
     if n % 2 == 1 {
         s[n / 2]
@@ -329,90 +247,550 @@ fn median(v: &[f64]) -> f64 {
     }
 }
 
-/// Arrêt sur image : les trois quarts des écarts voisins sont sous cette part du seuil absolu. Le seuil absolu y reste entier, pour qu'une image I au milieu d'un arrêt
-/// ne le coupe pas en deux.
-const LOW_MOTION_FACTOR: f64 = 0.25;
+// ---------------------------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------------------------
 
-/// Luminance moyenne (0-255, image réduite) au-dessous de laquelle une image insérée est
-/// « presque noire ».
-const NEAR_BLACK_LUMA: f64 = 24.0;
-
-/// Écart type (image réduite) sous lequel une image est uniforme : noir ou couleur unie générés.
-/// Une image de caméra, même sombre, garde du vignettage et du bruit au-dessus.
-const UNIFORM_STD: f64 = 1.0;
-
-fn runs_per_shot(a: &TemporalAnalyzer, st: &Settings, shots: &[Shot]) -> Vec<RepeatRun> {
-    // Absolu (script d'origine) ou relatif : une image presque identique à la précédente alors que
-    // le reste du plan bouge (grain, léger mouvement) est aussi une répétition.
-    // Une répétition doit aussi être nettement plus proche de sa voisine que les images du passage
-    // entre elles (`relative_repeat_factor` de la médiane locale) : dans un plan sombre, peu
-    // contrasté, qui bouge lentement, le vrai mouvement reste sous le seuil absolu (rush caméra
-    // H.264 10 bits : écarts de 0,056 à 0,24 pour un seuil de 0,12, aucune image répétée).
-    // Le seuil absolu de Manuel s'applique tel quel dès que le passage bouge franchement.
-    // Une copie exacte (image entière identique au pixel près) est toujours une répétition, quels
-    // que soient les réglages : la sensibilité ne joue que sur les images presque identiques.
-    let candidate = |f: i64| {
-        if a.exact_repeat(f) {
-            return true;
+/// Découpage prudent en plans sur l'écart 64 × 36 : pic au-dessus du seuil et 1,35 fois plus
+/// fort que ses deux voisins ; plans d'au moins 6 images, coupes espacées d'au moins 12 images ;
+/// un dernier bout de moins de 6 images rejoint le plan précédent.
+pub fn build_shots(legacy: &[f64], frames: i64, threshold: f64) -> Vec<(i64, i64)> {
+    let (min_len, min_dist, factor) = (6i64, 12i64, 1.35);
+    let last = frames - 1;
+    let mut shots = Vec::new();
+    let mut start = 0i64;
+    let mut last_cut: Option<i64> = None;
+    for (i, &d) in legacy.iter().enumerate() {
+        if d < threshold {
+            continue;
         }
-        a.diffs
-            .get((f - 1) as usize)
-            .map(|d| {
-                let lm = a.local_median(f, 12);
-                // Dans un arrêt sur image, presque tous les écarts voisins sont près de 0 : seuil normal
-                // (une image I au milieu d'un arrêt reste dans l'arrêt). Une cadence 2:2 n'a que la
-                // moitié de ses écarts à 0 : elle reste au seuil relatif. Au bord d'un arrêt (six écarts
-                // d'un côté près de 0), seuil réduit : l'arrêt commence à la bonne image.
-                let low = st.threshold * LOW_MOTION_FACTOR;
-                let still = |r: std::ops::RangeInclusive<i64>| r.clone().all(|k| a.mad(k).is_some_and(|m| m < low));
-                let abs_thr = if a.local_upper_quartile(f, 12) < low {
-                    st.threshold
-                } else if still(f + 1..=f + 6) || (f > 6 && still(f - 6..=f - 1)) {
-                    low
-                } else {
-                    st.threshold.min(lm * st.relative_repeat_factor)
-                };
-                d.ratio <= st.max_changed_ratio
-                    && (d.mad <= abs_thr
-                        || lm >= st.threshold * 4.0 && d.mad <= lm * st.relative_repeat_factor && d.mad <= st.threshold * 5.0)
-            })
-            .unwrap_or(false)
-    };
-    let mut runs = Vec::new();
-    for shot in shots {
-        let cands: Vec<i64> = (shot.start.max(1)..=shot.end).filter(|&f| candidate(f)).collect();
-        let mut i = 0;
-        while i < cands.len() {
-            let mut j = i;
-            while j + 1 < cands.len() && cands[j + 1] == cands[j] + 1 {
-                j += 1;
-            }
-            let mads: Vec<f64> = cands[i..=j].iter().filter_map(|&f| a.mad(f)).collect();
-            runs.push(RepeatRun {
-                id: runs.len() + 1,
-                shot: shot.index,
-                start: cands[i],
-                end: cands[j],
-                total: cands[j] - cands[i] + 2,
-                max_mad: mads.iter().cloned().fold(0.0, f64::max),
-                exact: cands[i..=j].iter().all(|&f| a.exact_repeat(f)),
-            });
-            i = j + 1;
+        let prev = if i > 0 { legacy[i - 1] } else { 0.0 };
+        let next = legacy.get(i + 1).copied().unwrap_or(0.0);
+        if d < prev * factor || d < next * factor {
+            continue;
+        }
+        let cut = i as i64 + 1;
+        if cut - start < min_len || last_cut.is_some_and(|c| cut - c < min_dist) {
+            continue;
+        }
+        if cut > start {
+            shots.push((start, cut - 1));
+            start = cut;
+            last_cut = Some(cut);
         }
     }
-    runs
+    if last >= start {
+        match shots.last_mut() {
+            Some(prev) if last - start + 1 < min_len => prev.1 = last,
+            _ => shots.push((start, last)),
+        }
+    }
+    shots
+}
+
+// ---------------------------------------------------------------------------------------------
+// Décision par paire
+// ---------------------------------------------------------------------------------------------
+
+/// Le creux [a, b) se détache-t-il de ses deux flancs du même plan (2 à 6 paires de chaque
+/// côté, médianes ≥ 0,10, pic ≤ 20 % de chacune) ? Au bord d'un plan, seule une égalité exacte
+/// des images réduites peut s'appuyer sur le flanc disponible.
+fn contrast_block(m: &[Pair], lo: usize, hi: usize, a: usize, b: usize) -> bool {
+    let left: Vec<f64> = (a.saturating_sub(6).max(lo)..a).map(|j| m[j].mad).collect();
+    let right: Vec<f64> = (b..hi.min(b + 6)).map(|j| m[j].mad).collect();
+    let peak = (a..b).map(|j| m[j].mad).fold(0.0, f64::max);
+    let (x, y) = (median(&left), median(&right));
+    if left.len() >= 2 && right.len() >= 2 {
+        return x.min(y) >= 0.10 && peak <= 0.20 * x.min(y);
+    }
+    peak == 0.0 && (left.len() >= 2 || right.len() >= 2) && (left.is_empty() || x >= 0.10) && (right.is_empty() || y >= 0.10)
+}
+
+/// Décision commune (script 11.4, `Decide`) sur chaque plan. `shots` en images ; la paire
+/// d'indice i compare l'image i+1 à l'image i.
+pub fn decide(m: &mut [Pair], shots: &[(i64, i64)], fps: i64) {
+    for &(s, e) in shots {
+        let (lo, hi) = (s as usize, (e as usize).min(m.len()));
+        if lo > 0 && lo - 1 < m.len() {
+            m[lo - 1].cut = true;
+            m[lo - 1].status = Status::Cut;
+        }
+        let mut candidates = Vec::new();
+        for i in lo..hi {
+            let g: Vec<f64> = (i.saturating_sub(6).max(lo)..=(i + 6).min(hi - 1)).filter(|&j| j != i).map(|j| m[j].mad).collect();
+            let p = &mut m[i];
+            p.context_count = g.len();
+            p.context_median = median(&g);
+            p.candidate = p.mad <= 0.60 && p.local <= 1.50 && p.changed <= 0.002;
+            if !p.candidate {
+                p.status = if p.mad <= 0.75 && p.changed <= 0.004 && p.local <= 3.0 { Status::RejectedMotion } else { Status::NotSelected };
+                continue;
+            }
+            candidates.push(i);
+            let c = contrast_block(m, lo, hi, i, i + 1);
+            let p = &mut m[i];
+            p.status = if !c {
+                Status::Uncertain
+            } else if p.mad == 0.0 {
+                Status::RepeatGrayZero
+            } else {
+                Status::RepeatVisual
+            };
+        }
+        // Blocs de candidates consécutives : comparés à l'extérieur, pas à leurs propres copies.
+        let mut a = lo;
+        while a < hi {
+            if !m[a].candidate {
+                a += 1;
+                continue;
+            }
+            let mut b = a + 1;
+            while b < hi && m[b].candidate {
+                b += 1;
+            }
+            if b - a > 1 && contrast_block(m, lo, hi, a, b) {
+                for p in &mut m[a..b] {
+                    p.status = if p.mad == 0.0 { Status::RepeatGrayZero } else { Status::RepeatVisual };
+                }
+            }
+            a = b;
+        }
+        // Preuve faible validée seulement par 8 cycles consécutifs d'une seule phase basse.
+        if hi <= lo {
+            continue;
+        }
+        let max_period = (2 * fps as usize).min((hi - lo) / 8);
+        for period in 2..=max_period {
+            let mut good = vec![false; hi - lo];
+            for &i in &candidates {
+                if i + period > hi {
+                    continue;
+                }
+                let low = m[i].mad;
+                let others: Vec<f64> = (i + 1..i + period).map(|j| m[j].mad).collect();
+                let min = others.iter().copied().fold(f64::MAX, f64::min);
+                let med = median(&others);
+                good[i - lo] = min > 0.0 && med >= 0.10 && low <= 0.90 * min && low <= 0.80 * med;
+            }
+            for phase in 0..period {
+                let mut j = phase;
+                while j < good.len() {
+                    if !good[j] {
+                        j += period;
+                        continue;
+                    }
+                    let first = j;
+                    while j < good.len() && good[j] {
+                        j += period;
+                    }
+                    if (j - first) / period < 8 {
+                        continue;
+                    }
+                    for k in (first..j).step_by(period) {
+                        if m[lo + k].status == Status::Uncertain {
+                            m[lo + k].status = Status::RepeatPeriodic;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Motifs périodiques (sur l'écart 64 × 36)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseKind {
+    Poster,
+    PosterShort,
+    PosterWeak,
+    Drop,
+}
+
+/// Secteur périodique : de `start` à `end` (images), période, phase du pic de mouvement
+/// (image d'arrivée modulo la période).
+#[derive(Clone, Copy, Debug)]
+pub struct PhaseSector {
+    pub start: i64,
+    pub end: i64,
+    pub period: i64,
+    pub phase: i64,
+    pub cycles: i64,
+    pub score: f64,
+    pub support: f64,
+    pub high: f64,
+    pub low: f64,
+    pub kind: PhaseKind,
+}
+
+impl PhaseSector {
+    pub fn is_poster(&self) -> bool {
+        self.kind != PhaseKind::Drop
+    }
+}
+
+/// Garde les hypothèses les plus fortes sans chevauchement (secteurs longs et bien soutenus
+/// d'abord, la plus petite période à égalité).
+fn keep_best(mut shot: Vec<PhaseSector>) -> Vec<PhaseSector> {
+    shot.sort_by(|x, y| {
+        let sx = (x.end - x.start + 1) as f64 * x.score;
+        let sy = (y.end - y.start + 1) as f64 * y.score;
+        sy.total_cmp(&sx).then(x.period.cmp(&y.period))
+    });
+    let mut keep: Vec<PhaseSector> = Vec::new();
+    for x in shot {
+        if !keep.iter().any(|y| x.start <= y.end && y.start <= x.end) {
+            keep.push(x);
+        }
+    }
+    keep
+}
+
+/// Images retirées à intervalle régulier (ex. 30 → 25 i/s) : un pic de mouvement qui revient.
+fn evaluate_drop(lm: &[f64], a: i64, p: i64, cycles: i64) -> Option<PhaseSector> {
+    let v = |j: i64, c: i64| lm[(a + c * p + j - 1) as usize];
+    let med: Vec<f64> = (0..p).map(|j| median(&(0..cycles).map(|c| v(j, c)).collect::<Vec<_>>())).collect();
+    let mut peak = 0usize;
+    for j in 1..p as usize {
+        if med[j] > med[peak] {
+            peak = j;
+        }
+    }
+    let lows: Vec<f64> = (0..p as usize).filter(|&j| j != peak).map(|j| med[j]).collect();
+    let (low, high) = (median(&lows), med[peak]);
+    let max_low = lows.iter().copied().fold(0.0, f64::max);
+    if low < 0.20 || high < 0.45 || high < 1.55 * low || high < 1.30 * max_low || high > 3.5 * low {
+        return None;
+    }
+    let mut supported = 0;
+    for c in 0..cycles {
+        let other: Vec<f64> = (0..p).filter(|&j| j as usize != peak).map(|j| v(j, c)).collect();
+        let mx = other.iter().copied().fold(0.0, f64::max);
+        let b = median(&other);
+        let vp = v(peak as i64, c);
+        if b >= 0.10 && vp >= 1.40 * b && vp >= 1.12 * mx && vp <= 4.0 * b && vp < 20.0 {
+            supported += 1;
+        }
+    }
+    if (supported as f64) < (cycles as f64 * 0.75).ceil() {
+        return None;
+    }
+    let s = supported as f64 / cycles as f64;
+    Some(PhaseSector { start: a - 1, end: a + cycles * p - 1, period: p, phase: (a + peak as i64) % p, cycles, score: s * (high / low).min(2.5), support: s, high, low, kind: PhaseKind::Drop })
+}
+
+fn scan_drops(lm: &[f64], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
+    let periods: &[i64] = match fps {
+        24 => &[4, 24],
+        25 => &[5],
+        _ => &[],
+    };
+    let mut all = Vec::new();
+    for &(s, e) in shots {
+        let (lo, hi) = (s + 1, e);
+        let mut shot = Vec::new();
+        for &p in periods {
+            let cycles = 8.min((hi - lo + 1) / p);
+            if cycles < 6 {
+                continue;
+            }
+            let last = hi - cycles * p + 1;
+            let mut found = Vec::new();
+            let mut a = lo;
+            loop {
+                if let Some(x) = evaluate_drop(lm, a, p, cycles) {
+                    found.push(x);
+                }
+                if a >= last {
+                    break;
+                }
+                a = (a + 4 * p).min(last);
+            }
+            // Fenêtres qui se touchent avec la même phase absolue : réunies, sans combler de trou.
+            let mut merged: Vec<PhaseSector> = Vec::new();
+            for x in found {
+                if let Some(prev) = merged.iter_mut().rev().find(|m| m.phase == x.phase && x.start <= m.end) {
+                    prev.end = prev.end.max(x.end);
+                    prev.score = prev.score.min(x.score);
+                    prev.support = prev.support.min(x.support);
+                    prev.cycles = prev.cycles.max(x.cycles);
+                } else {
+                    merged.push(x);
+                }
+            }
+            shot.extend(merged);
+        }
+        all.extend(keep_best(shot));
+    }
+    all
+}
+
+/// Posterisation (« sample and hold ») : une phase de mouvement, puis des phases basses.
+/// Fenêtres de `window` cycles ; `strong` : variante courte (4 cycles) plus exigeante.
+fn scan_poster(lm: &[f64], shots: &[(i64, i64)], window: i64, strong: bool) -> Vec<PhaseSector> {
+    let mut all = Vec::new();
+    for &(s, e) in shots {
+        let (lo, hi) = (s + 1, e);
+        let mut shot: Vec<PhaseSector> = Vec::new();
+        for p in 2..=12i64 {
+            if hi - lo + 1 < window * p {
+                continue;
+            }
+            for phase in 0..p {
+                let a = lo + (phase - lo % p + p) % p;
+                let count = (hi - a + 1) / p;
+                if count < window {
+                    continue;
+                }
+                let v: Vec<Vec<f64>> = (0..p).map(|j| (0..count).map(|c| lm[(a + c * p + j - 1) as usize]).collect()).collect();
+                let good: Vec<bool> = (0..count as usize)
+                    .map(|c| {
+                        let max_low = (1..p as usize).map(|j| v[j][c]).fold(0.0, f64::max);
+                        v[0][c] >= 0.25 && v[0][c] >= if strong { 3.0 } else { 2.0 } * max_low.max(0.015)
+                    })
+                    .collect();
+                let mut prev: Option<usize> = None;
+                for i in 0..=(count - window) as usize {
+                    let hits: Vec<usize> = (0..window as usize).filter(|&c| good[i + c]).collect();
+                    if hits.len() < if strong { window as usize } else { 5 } {
+                        continue;
+                    }
+                    let win = i..i + window as usize;
+                    let high = median(&v[0][win.clone()]);
+                    let max_low = (1..p as usize).map(|j| median(&v[j][win.clone()])).fold(0.0, f64::max);
+                    if high < 0.25 || high < if strong { 4.0 } else { 2.8 } * max_low.max(0.015) {
+                        continue;
+                    }
+                    let (first, last) = (hits[0] as i64, *hits.last().unwrap() as i64);
+                    let start = a + (i as i64 + first) * p - 1;
+                    let end = a + (i as i64 + last + 1) * p - 1;
+                    let support = hits.len() as f64 / window as f64;
+                    match prev {
+                        Some(k) if start <= shot[k].end + 1 => {
+                            let x = &mut shot[k];
+                            x.end = x.end.max(end);
+                            x.score = x.score.min(support);
+                            x.support = x.support.min(support);
+                            x.cycles = (x.end - x.start) / p;
+                        }
+                        _ => {
+                            let kind = if strong { PhaseKind::PosterShort } else { PhaseKind::Poster };
+                            shot.push(PhaseSector { start, end, period: p, phase, cycles: last - first + 1, score: support, support, high, low: max_low, kind });
+                            prev = Some(shot.len() - 1);
+                        }
+                    }
+                }
+            }
+        }
+        all.extend(keep_best(shot));
+    }
+    all.sort_by_key(|x| x.start);
+    all
+}
+
+/// Motif long, cohérent et de faible amplitude, seulement dans un plan sans autre secteur.
+fn scan_weak_poster(lm: &[f64], shots: &[(i64, i64)], primary: &[PhaseSector]) -> Vec<PhaseSector> {
+    let mut out = Vec::new();
+    for &(s, e) in shots {
+        let (lo, hi) = (s + 1, e);
+        if primary.iter().any(|o| o.start <= hi && o.end >= lo - 1) {
+            continue;
+        }
+        let mut best: Option<PhaseSector> = None;
+        for p in 2..=12i64 {
+            for shift in 0..p {
+                let a = lo + shift;
+                let count = (hi - a + 1) / p;
+                if count < 10 {
+                    continue;
+                }
+                let v: Vec<Vec<f64>> = (0..p).map(|j| (0..count).map(|c| lm[(a + c * p + j - 1) as usize]).collect()).collect();
+                let med: Vec<f64> = v.iter().map(|x| median(x)).collect();
+                let mut peak = 0usize;
+                for j in 1..p as usize {
+                    if med[j] > med[peak] {
+                        peak = j;
+                    }
+                }
+                let low = (0..p as usize).filter(|&j| j != peak).map(|j| med[j]).fold(0.0, f64::max);
+                if low > 0.35 || med[peak] < 1.10 * low.max(0.015) {
+                    continue;
+                }
+                let hits = (0..count as usize).filter(|&c| (0..p as usize).all(|j| j == peak || v[peak][c] > v[j][c])).count();
+                let support = hits as f64 / count as f64;
+                if support < 0.90 {
+                    continue;
+                }
+                let x = PhaseSector { start: a - 1, end: a + count * p - 1, period: p, phase: (a + peak as i64) % p, cycles: count, score: support * (count * p) as f64, support, high: med[peak], low, kind: PhaseKind::PosterWeak };
+                if best.is_none_or(|b| x.score > b.score || (x.score == b.score && p < b.period)) {
+                    best = Some(x);
+                }
+            }
+        }
+        out.extend(best);
+    }
+    out
+}
+
+/// Motifs périodiques de tout le fichier (script 11.4, `RecognizePatterns`).
+pub fn recognize_patterns(lm: &[f64], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
+    let primary = scan_poster(lm, shots, 6, false);
+    let mut result = primary.clone();
+    // Récupération courte (4 cycles forts) seulement dans les plans sans secteur.
+    for &(s, e) in shots {
+        if primary.iter().any(|x| x.start <= e && x.end >= s) {
+            continue;
+        }
+        result.extend(scan_poster(lm, &[(s, e)], 4, true));
+    }
+    result.sort_by_key(|x| x.start);
+    let weak = scan_weak_poster(lm, shots, &result);
+    result.extend(weak);
+    result.extend(scan_drops(lm, shots, fps));
+    result.sort_by_key(|x| x.start);
+    result
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blocs (11.4)
+// ---------------------------------------------------------------------------------------------
+
+/// Blocs cohérents d'au moins 4 paires : acceptés s'ils se détachent des deux côtés (écart global
+/// et pire case), ou si un motif de posterisation reconnu disparaît jusqu'à une vraie coupe.
+pub fn validate_blocks(m: &mut [Pair], shots: &[(i64, i64)], phases: &[PhaseSector]) {
+    let mut peak_phase = vec![false; m.len()];
+    for p in phases.iter().filter(|p| p.is_poster() && p.period >= 2) {
+        for f in p.start + 1..=p.end {
+            let i = f - 1;
+            if i >= 0 && (i as usize) < m.len() && f % p.period == p.phase {
+                peak_phase[i as usize] = true;
+            }
+        }
+    }
+    for &(s, e) in shots {
+        let (lo, hi) = (s as usize, (e as usize).min(m.len()));
+        let mut a = lo;
+        while a < hi {
+            if !m[a].block_base() {
+                a += 1;
+                continue;
+            }
+            let mut b = a + 1;
+            while b < hi && m[b].block_base() {
+                b += 1;
+            }
+            if b - a < 4 || m[a..b].iter().all(|p| p.status.is_repeat()) {
+                a = b;
+                continue;
+            }
+            let mg = m[a..b].iter().map(|p| p.mad).fold(0.0, f64::max);
+            let ml = m[a..b].iter().map(|p| p.local).fold(0.0, f64::max);
+            let (gl, ll): (Vec<f64>, Vec<f64>) = (a.saturating_sub(12).max(lo)..a).map(|j| (m[j].mad, m[j].local)).unzip();
+            let (gr, lr): (Vec<f64>, Vec<f64>) = (b..hi.min(b + 12)).map(|j| (m[j].mad, m[j].local)).unzip();
+            let (x, y, u, v) = (median(&gl), median(&gr), median(&ll), median(&lr));
+            let mut ok = gl.len() >= 2 && gr.len() >= 2 && x.min(y) >= 0.10 && u.min(v) > 0.0 && mg <= 0.20 * x.max(y) && mg <= 0.80 * x.min(y) && ml <= 0.10 * u.min(v);
+            // Un mouvement de posterisation reconnu disparaît jusqu'à une VRAIE coupe : la coupe
+            // borne le bloc, son grand écart ne sert jamais de référence.
+            if !ok && b == hi && hi < m.len() && m[hi].cut && a > lo && peak_phase[a - 1] {
+                let (pg, pl): (Vec<f64>, Vec<f64>) = (a.saturating_sub(24).max(lo)..a).filter(|&j| peak_phase[j]).map(|j| (m[j].mad, m[j].local)).unzip();
+                if pg.len() >= 3 {
+                    let (gx, lx) = (median(&pg), median(&pl));
+                    ok = gx > 0.0 && lx > 0.0 && mg <= 0.35 * gx && ml <= 0.10 * lx;
+                }
+            }
+            if ok {
+                for p in &mut m[a..b] {
+                    if !p.status.is_repeat() {
+                        p.status = Status::RepeatBlock;
+                    }
+                }
+            }
+            a = b;
+        }
+    }
+}
+
+/// Décision complète sur des mesures déjà faites : plans, paires, motifs, blocs. Utilisée par
+/// l'analyse et pour rejouer les mesures de Manuel (validation hors film).
+pub fn classify(pairs: &mut [Pair], legacy: &[f64], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
+    decide(pairs, shots, fps);
+    let phases = recognize_patterns(legacy, shots, fps);
+    validate_blocks(pairs, shots, &phases);
+    phases
+}
+
+// ---------------------------------------------------------------------------------------------
+// Marqueurs
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Repeat,
+    Hold,
+    Cadence,
+    Poster,
+    Drop,
+    Complex,
+    Black,
+    DarkInsert,
+    Flash,
+}
+
+impl Kind {
+    fn temporal(self) -> bool {
+        matches!(self, Kind::Repeat | Kind::Hold | Kind::Cadence)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Marker {
+    kind: Kind,
+    start: i64,
+    end: i64,
+    /// Copies observées (première, dernière image).
+    runs: Vec<(i64, i64)>,
+    interval: Option<i64>,
+    label: String,
+    detail: String,
+    /// Paire isolée : médiane et nombre des voisines, rapport à la médiane.
+    rel: Option<(f64, usize, f64)>,
+    /// Noir court inséré entre deux images (à voir), et non amorce ou noir long.
+    inserted: bool,
+}
+
+impl Marker {
+    fn new(kind: Kind, start: i64, end: i64, label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Marker { kind, start, end, runs: Vec::new(), interval: None, label: label.into(), detail: detail.into(), rel: None, inserted: false }
+    }
+}
+
+/// Suite d'images répétées dans un plan.
+#[derive(Clone, Debug)]
+struct Run {
+    shot: usize,
+    start: i64,
+    end: i64,
+    /// Images identiques, source comprise.
+    total: i64,
+}
+
+#[derive(Clone, Debug)]
+struct Group {
+    shot: usize,
+    run_lens: Vec<i64>,
+    interval: i64,
+    pattern: String,
+    start: i64,
+    end: i64,
+    runs: Vec<Run>,
 }
 
 fn cadence_pattern(run_len: i64, interval: i64, fps: i64) -> String {
-    if run_len >= 2 && interval == run_len {
-        // Chaque image tenue N fois, sans exception : animation « en 2 » (ou en 3), ou film converti.
-        format!("each image held {run_len} frames (shot on {run_len}s: animation or frame-rate conversion)")
-    } else if run_len == 2 {
+    if run_len == 2 {
         if (interval - fps).abs() <= 1 {
-            // Une image répétée par seconde : film tourné à fps-1 images par seconde (24 dans 25).
-            format!("{} fps in {} (one repeated frame per second)", fps - 1, fps)
-        } else if (24..=26).contains(&interval) {
-            "24 fps in 25 timeline cadence".into()
+            "regular cadence around 1 second".into()
         } else {
             "regular cadence / possible retime".into()
         }
@@ -423,77 +801,56 @@ fn cadence_pattern(run_len: i64, interval: i64, fps: i64) -> String {
     }
 }
 
-fn cadence_groups(runs: &[RepeatRun], fps: i64, max_frames: i64) -> Vec<Cadence> {
-    let tol = 1;
-    let mut groups = Vec::new();
-    if runs.len() < 3 {
-        return groups;
-    }
-    let mut used: HashSet<usize> = HashSet::new();
+/// Cadences d'un plan : au moins 3 suites de même longueur à intervalle constant (± 1 image).
+fn cadence_groups(runs: &[Run], fps: i64, max_frames: i64) -> Vec<Group> {
+    let mut out = Vec::new();
+    let mut used = vec![false; runs.len()];
     let mut lens: Vec<i64> = Vec::new();
     for r in runs {
         if !lens.contains(&r.total) {
             lens.push(r.total);
         }
     }
-    for run_len in lens {
-        let mut list: Vec<&RepeatRun> = runs.iter().filter(|r| r.total == run_len).collect();
-        list.sort_by_key(|r| r.start);
+    for l in lens {
+        let list: Vec<usize> = (0..runs.len()).filter(|&k| runs[k].total == l).collect();
         if list.len() < 3 {
             continue;
         }
-        for i in 0..=(list.len() - 3) {
-            if used.contains(&list[i].id) {
+        for i in 0..list.len() - 2 {
+            if used[list[i]] {
                 continue;
             }
-            let base = list[i + 1].start - list[i].start;
+            let base = runs[list[i + 1]].start - runs[list[i]].start;
             if base <= 0 || base > max_frames {
                 continue;
             }
-            let mut cand = vec![list[i].clone()];
-            let mut last = list[i].start;
-            for r in list.iter().skip(i + 1) {
-                let iv = r.start - last;
+            let mut cand = vec![list[i]];
+            for &k in &list[i + 1..] {
+                if used[k] {
+                    continue;
+                }
+                let iv = runs[k].start - runs[*cand.last().unwrap()].start;
                 if iv > max_frames {
                     break;
                 }
-                if (iv - base).abs() <= tol {
-                    cand.push((*r).clone());
-                    last = r.start;
-                } else if iv > base + tol {
+                if (iv - base).abs() <= 1 {
+                    cand.push(k);
+                } else if iv > base + 1 {
                     break;
                 }
             }
             if cand.len() >= 3 {
-                cand.iter().for_each(|c| {
-                    used.insert(c.id);
-                });
-                groups.push(Cadence {
-                    shot: cand[0].shot,
-                    run_len,
-                    run_lens: vec![run_len],
-                    interval: base,
-                    pattern: cadence_pattern(run_len, base, fps),
-                    start: cand[0].start,
-                    end: cand.last().unwrap().end,
-                    max_mad: cand.iter().map(|c| c.max_mad).fold(0.0, f64::max),
-                    runs: cand,
-                });
+                cand.iter().for_each(|&k| used[k] = true);
+                let rs: Vec<Run> = cand.iter().map(|&k| runs[k].clone()).collect();
+                out.push(Group { shot: rs[0].shot, run_lens: vec![l], interval: base, pattern: cadence_pattern(l, base, fps), start: rs[0].start, end: rs.last().unwrap().end, runs: rs });
             }
         }
     }
-    groups.sort_by_key(|g| g.start);
-    groups
+    out.sort_by_key(|g| g.start);
+    out
 }
 
-fn union_runs(a: &[RepeatRun], b: &[RepeatRun]) -> Vec<RepeatRun> {
-    let mut seen = HashSet::new();
-    let mut v: Vec<RepeatRun> = a.iter().chain(b.iter()).filter(|r| seen.insert(r.id)).cloned().collect();
-    v.sort_by_key(|r| r.start);
-    v
-}
-
-/// Arrondi « au pair le plus proche », comme [math]::Round en PowerShell.
+/// Arrondi au pair le plus proche (comme `Math.Round` de .NET dans le script).
 fn round_half_even(x: f64) -> i64 {
     let r = x.round();
     if (x - x.trunc()).abs() == 0.5 && (r as i64) % 2 != 0 {
@@ -503,89 +860,52 @@ fn round_half_even(x: f64) -> i64 {
     }
 }
 
-fn merge_groups(groups: Vec<Cadence>, max_gap: i64) -> Vec<Cadence> {
-    let mut out: Vec<Cadence> = Vec::new();
+fn join_groups(a: Group, b: Group, pattern: Option<String>) -> Group {
+    let mut runs: Vec<Run> = a.runs.into_iter().chain(b.runs).collect();
+    runs.sort_by_key(|r| r.start);
+    runs.dedup_by_key(|r| r.start);
+    let mut lens: Vec<i64> = runs.iter().map(|r| r.total).collect();
+    lens.sort();
+    lens.dedup();
+    Group { shot: a.shot, interval: round_half_even((a.interval + b.interval) as f64 / 2.0), pattern: pattern.unwrap_or(a.pattern), start: a.start.min(b.start), end: a.end.max(b.end), runs, run_lens: lens }
+}
+
+/// Groupes voisins du même plan, même motif et même longueur, intervalle ± 1, trou ≤ `max_gap`.
+fn merge_groups(mut groups: Vec<Group>, max_gap: i64) -> Vec<Group> {
+    groups.sort_by_key(|g| g.start);
+    let mut out: Vec<Group> = Vec::new();
     for g in groups {
-        if let Some(cur) = out.last_mut() {
-            let ok = cur.shot == g.shot
-                && cur.pattern == g.pattern
-                && cur.run_len == g.run_len
-                && (cur.interval - g.interval).abs() <= 1
-                && g.start - cur.end <= max_gap;
-            if ok {
-                cur.interval = round_half_even((cur.interval + g.interval) as f64 / 2.0);
-                cur.end = g.end;
-                cur.max_mad = cur.max_mad.max(g.max_mad);
-                cur.runs = union_runs(&cur.runs, &g.runs);
-                continue;
-            }
+        let join = out.last().is_some_and(|c| c.shot == g.shot && c.pattern == g.pattern && c.run_lens == g.run_lens && (c.interval - g.interval).abs() <= 1 && g.start - c.end <= max_gap);
+        if join {
+            let c = out.pop().unwrap();
+            out.push(join_groups(c, g, None));
+        } else {
+            out.push(g);
         }
-        out.push(g);
     }
     out
 }
 
-fn collapse_families(mut groups: Vec<Cadence>) -> Vec<Cadence> {
+/// Familles qui se chevauchent (± 2 images) dans un plan, intervalle ± 1 : une seule cadence.
+fn collapse_families(mut groups: Vec<Group>) -> Vec<Group> {
     groups.sort_by_key(|g| (g.shot, g.start, g.interval));
-    let mut out: Vec<Cadence> = Vec::new();
+    let mut out: Vec<Group> = Vec::new();
     for g in groups {
-        if let Some(cur) = out.last_mut() {
-            let overlap = !(g.start > cur.end + 2 || cur.start > g.end + 2);
-            if cur.shot == g.shot && (cur.interval - g.interval).abs() <= 1 && overlap {
-                cur.runs = union_runs(&cur.runs, &g.runs);
-                let mut lens: Vec<i64> = cur.runs.iter().map(|r| r.total).collect();
-                lens.sort();
-                lens.dedup();
-                if lens.len() > 1 {
-                    cur.pattern = "mixed cadence / possible retime".into();
-                }
-                cur.run_lens = lens;
-                cur.interval = round_half_even((cur.interval + g.interval) as f64 / 2.0);
-                cur.start = cur.start.min(g.start);
-                cur.end = cur.end.max(g.end);
-                cur.max_mad = cur.runs.iter().map(|r| r.max_mad).fold(0.0, f64::max);
-                continue;
-            }
+        let join = out.last().is_some_and(|c| c.shot == g.shot && (c.interval - g.interval).abs() <= 1 && !(g.start > c.end + 2 || c.start > g.end + 2));
+        if join {
+            let c = out.pop().unwrap();
+            let mixed = c.run_lens != g.run_lens || c.run_lens.len() > 1;
+            let pattern = mixed.then(|| "mixed cadence / possible retime".to_string());
+            out.push(join_groups(c, g, pattern));
+        } else {
+            out.push(g);
         }
-        out.push(g);
     }
     out.sort_by_key(|g| g.start);
     out
 }
 
-/// Cadences qui se chevauchent ou se suivent dans un même plan : un seul défaut. On garde la description de
-/// la cadence la plus fournie et toutes les répétitions.
-fn merge_overlapping(mut groups: Vec<Cadence>) -> Vec<Cadence> {
-    groups.sort_by_key(|g| (g.shot, g.start));
-    let mut out: Vec<Cadence> = Vec::new();
-    for g in groups {
-        if let Some(cur) = out.last_mut() {
-            // Même plan, et pas plus de deux intervalles de trou (une répétition manquée).
-            if cur.shot == g.shot && g.start <= cur.end + 2 * cur.interval.max(g.interval) + 2 {
-                if g.runs.len() > cur.runs.len() {
-                    cur.interval = g.interval;
-                    cur.pattern = g.pattern.clone();
-                }
-                cur.runs = union_runs(&cur.runs, &g.runs);
-                let mut lens: Vec<i64> = cur.runs.iter().map(|r| r.total).collect();
-                lens.sort();
-                lens.dedup();
-                if lens.len() > 1 {
-                    cur.pattern = "mixed cadence / possible retime".into();
-                }
-                cur.run_lens = lens;
-                cur.start = cur.start.min(g.start);
-                cur.end = cur.end.max(g.end);
-                cur.max_mad = cur.max_mad.max(g.max_mad);
-                continue;
-            }
-        }
-        out.push(g);
-    }
-    out.sort_by_key(|g| g.start);
-    out
-}
-
+/// Résultat de l'analyse temporelle.
 pub struct TemporalResult {
     pub events: Vec<Event>,
     /// Plans détectés : (première image, dernière image).
@@ -594,514 +914,560 @@ pub struct TemporalResult {
     pub median_mad: f64,
 }
 
-pub fn analyze(a: &TemporalAnalyzer, st: &Settings, fps_real: f64, base: TcBase, start_tc: i64) -> TemporalResult {
-    let fps = base.fps as i64;
+fn shot_of(shots: &[(i64, i64)], a: i64, b: i64) -> Option<usize> {
+    shots.iter().position(|s| a >= s.0 && b <= s.1)
+}
+
+pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64) -> TemporalResult {
+    let fps = base.fps.max(1) as i64;
     let tc = |f: i64| base.format(start_tc + f);
-    let mut events = Vec::new();
-    if a.frame_count() < 2 {
-        return TemporalResult { events, shots: Vec::new(), shot_count: 0, median_mad: 0.0 };
+    let n = a.frame_count();
+    if n < 2 {
+        return TemporalResult { events: Vec::new(), shots: Vec::new(), shot_count: 0, median_mad: 0.0 };
     }
-    let all_mad: Vec<f64> = a.diffs.iter().map(|d| d.mad).collect();
-    let med = median(&all_mad);
-    let shot_thr = st.min_shot_cut_threshold.max(med * 12.0);
-    let single_thr = (shot_thr * st.single_frame_cut_factor).max(30.0);
-    let micro_thr = (shot_thr * 1.5).max(30.0);
+    let med = median(&a.legacy);
+    let shot_thr = 20.0f64.max(med * 12.0);
+    let shots = build_shots(&a.legacy, n, shot_thr);
+    let mut m = a.pairs.clone();
+    let phases = classify(&mut m, &a.legacy, &shots, fps);
 
-    // Images isolées très sombres ou très claires : forte rupture à l'entrée et à la sortie.
-    for f in 1..a.frame_count() {
-        let (Some(min), Some(mout), Some(y)) = (a.mad(f), a.mad(f + 1), a.luma(f)) else { continue };
-        if min < single_thr || mout < single_thr {
+    // Repères spatiaux : noir, insertion sombre unie, flash.
+    let mut spatial: Vec<Marker> = Vec::new();
+    let mut f = 0usize;
+    while f < a.frames.len() {
+        if !a.frames[f].black {
+            f += 1;
             continue;
         }
-        let hint = if y <= st.single_dark_luma_max {
-            "Isolated black frame"
-        } else if y >= st.single_bright_luma_min {
-            "Flash (isolated white frame)"
-        } else {
-            continue;
-        };
-        events.push(Event {
-            check: "temporal.single_frame".into(),
-            severity: Severity::Error,
-            start_frame: f,
-            end_frame: f,
-            tc_in: tc(f),
-            tc_out: tc(f),
-            label: hint.into(),
-            detail: format!("mean luma {y:.1}, change in {min:.1} / out {mout:.1}"),
-            experimental: false,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: Vec::new(),
-        });
+        let s = f;
+        while f < a.frames.len() && a.frames[f].black {
+            f += 1;
+        }
+        let avg = a.frames[s..f].iter().map(|x| x.luma).sum::<f64>() / (f - s) as f64;
+        let mx = a.frames[s..f].iter().map(|x| x.max).max().unwrap_or(0);
+        let (s, e) = (s as i64, f as i64 - 1);
+        // Un noir court entre deux images (pas en tête ni en fin) est une insertion à voir ;
+        // une amorce ou un noir long est noté sans alerte.
+        let inserted = s > 0 && e < n - 1 && e - s < (fps / 2).max(1);
+        let mut mk = Marker::new(Kind::Black, s, e, if inserted { "Short black insert" } else { "Black / near-black" }, format!("{} frame(s), mean luma {avg:.1}, max {mx} (reduced grey){}", e - s + 1, if mx == 0 { ", all samples zero" } else { "" }));
+        mk.inserted = inserted;
+        spatial.push(mk);
     }
-
-    // Image étrangère isolée : différente de ses deux voisines, alors que les voisines se ressemblent
-    // (image grise, rouge, d'un autre plan). Complète la règle sombre/claire ci-dessus.
-    for f in 1..a.frame_count() - 1 {
-        let (Some(min), Some(mout), Some(sk)) = (a.mad(f), a.mad(f + 1), a.skip_mad(f)) else { continue };
-        if min < shot_thr || mout < shot_thr || sk > 0.25 * min.min(mout) {
+    let mut f = 1usize;
+    while f < a.frames.len() {
+        if !a.frames[f].flat {
+            f += 1;
             continue;
         }
-        if events.iter().any(|e: &Event| e.check == "temporal.single_frame" && e.start_frame == f) {
-            continue;
+        let s = f;
+        while f < a.frames.len() && a.frames[f].flat {
+            f += 1;
         }
-        let (y, sd) = (a.luma(f).unwrap_or(0.0), a.std.get(f as usize).copied().unwrap_or(0.0));
-        let label = if sd < 6.0 { "Isolated flat frame (grey, colour)" } else { "Isolated foreign frame" };
-        events.push(Event {
-            check: "temporal.single_frame".into(),
-            severity: Severity::Error,
-            start_frame: f,
-            end_frame: f,
-            tc_in: tc(f),
-            tc_out: tc(f),
-            label: label.into(),
-            detail: format!("mean luma {y:.1}, std dev {sd:.1}, neighbours differ by {sk:.1}"),
-            experimental: false,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: Vec::new(),
-        });
+        if f < a.frames.len() && f - s <= (fps as usize / 2).max(1) && a.legacy[s - 1] >= 30.0 && a.legacy[f - 1] >= 30.0 {
+            let avg = a.frames[s..f].iter().map(|x| x.luma).sum::<f64>() / (f - s) as f64;
+            spatial.push(Marker::new(Kind::DarkInsert, s as i64, f as i64 - 1, "Short dark uniform insert", format!("{} frame(s), mean luma {avg:.1}, abrupt changes on both sides", f - s)));
+        }
+    }
+    let single_thr = (shot_thr * 1.75).max(30.0);
+    for i in 0..a.legacy.len().saturating_sub(1) {
+        let (min, mout) = (a.legacy[i], a.legacy[i + 1]);
+        let fr = i + 1;
+        // Une image isolée sombre est déjà couverte par le noir.
+        if min >= single_thr && mout >= single_thr && a.frames[fr].luma >= 220.0 {
+            spatial.push(Marker::new(Kind::Flash, fr as i64, fr as i64, "Flash (isolated bright frame)", format!("mean luma {:.1}, change in {min:.1} / out {mout:.1}", a.frames[fr].luma)));
+        }
     }
 
-    // Image presque noire insérée, avec du grain : plus sombre que ses deux voisines, qui se
-    // ressemblent entre elles, et nettement plus différente d'elles que le reste du passage.
-    // Ne demande pas un saut aussi fort que la règle « image noire isolée » (plan voisin sombre).
-    for f in 1..a.frame_count() - 1 {
-        let (Some(min), Some(mout), Some(sk), Some(y), Some(yp), Some(yn)) = (a.mad(f), a.mad(f + 1), a.skip_mad(f), a.luma(f), a.luma(f - 1), a.luma(f + 1)) else { continue };
-        let jump = min.min(mout);
-        if y > NEAR_BLACK_LUMA || yp < y + 6.0 || yn < y + 6.0 || jump < 2.0 || sk > 0.35 * jump || jump < 4.0 * a.local_median(f, 12) {
-            continue;
+    // Suites de répétitions par plan (une suite commence à la première copie : A-B-B-C, le
+    // second B).
+    let mut runs: Vec<Run> = Vec::new();
+    for (k, &(s, e)) in shots.iter().enumerate() {
+        let mut f = s + 1;
+        while f <= e {
+            if !m[(f - 1) as usize].status.is_repeat() {
+                f += 1;
+                continue;
+            }
+            let r0 = f;
+            while f <= e && m[(f - 1) as usize].status.is_repeat() {
+                f += 1;
+            }
+            runs.push(Run { shot: k, start: r0, end: f - 1, total: f - r0 + 1 });
         }
-        if events.iter().any(|e: &Event| e.check == "temporal.single_frame" && e.start_frame == f) {
-            continue;
-        }
-        events.push(Event {
-            check: "temporal.single_frame".into(),
-            severity: Severity::Error,
-            start_frame: f,
-            end_frame: f,
-            tc_in: tc(f),
-            tc_out: tc(f),
-            label: "Isolated near-black frame".into(),
-            detail: format!("mean luma {y:.1} between {yp:.1} and {yn:.1}, neighbours differ by {sk:.1}"),
-            experimental: true,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: Vec::new(),
-        });
     }
-
-    // Plans très courts (images insérées). Une image isolée déjà signalée n'est pas répétée ici ;
-    // des images unies (rouge, gris…) sont nommées comme telles.
-    let raw = build_shots(a, micro_thr, None, 1, st.shot_peak_factor);
-    // Le premier et le dernier plan du fichier ne sont pas des images insérées : le début et la
-    // fin du fichier ne sont pas des coupes.
-    let last = a.luma.len() as i64 - 1;
-    for s in raw.iter().filter(|s| s.end - s.start < st.micro_shot_max_frames && s.start > 0 && s.end < last) {
-        if events.iter().any(|e: &Event| e.check == "temporal.single_frame" && e.start_frame <= s.start && e.end_frame >= s.end) {
-            continue;
-        }
-        let n = s.end - s.start + 1;
-        let flat = (s.start..=s.end).all(|f| a.std.get(f as usize).is_some_and(|sd| *sd < 6.0));
-        let label = match (flat, n) {
-            (true, 1) => "Inserted flat frame (grey, colour)".to_string(),
-            (true, _) => format!("{n} inserted flat frames (grey, colour)"),
-            (false, _) => "Very short shot (inserted frame?)".to_string(),
-        };
-        events.push(Event {
-            check: "temporal.micro_shot".into(),
-            severity: Severity::Warning,
-            start_frame: s.start,
-            end_frame: s.end,
-            tc_in: tc(s.start),
-            tc_out: tc(s.end),
-            label,
-            detail: format!("{} frame(s), mean luma {:.1}", n, s.avg_luma),
-            experimental: false,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: Vec::new(),
-        });
-    }
-
-    let shots = build_shots(a, shot_thr, Some(st.min_shot_length), st.min_cut_distance, st.shot_peak_factor);
-    for s in shots.iter().filter(|s| s.avg_luma <= st.dark_segment_luma_max) {
-        events.push(Event {
-            check: "temporal.dark_segment".into(),
-            severity: Severity::Info,
-            start_frame: s.start,
-            end_frame: s.end,
-            tc_in: tc(s.start),
-            tc_out: tc(s.end),
-            label: "Dark segment".into(),
-            detail: format!("{} frames, mean luma {:.1}", s.end - s.start + 1, s.avg_luma),
-            experimental: false,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: Vec::new(),
-        });
-    }
-
-    let runs = runs_per_shot(a, st, &shots);
-    let max_cad = 50i64.min((fps_real * st.max_cadence_seconds).round() as i64);
-    let weak_max = st.threshold * st.weak_cadence_mad_factor;
-    let mut raw_groups = Vec::new();
-    for s in &shots {
-        let sr: Vec<RepeatRun> = runs.iter().filter(|r| r.shot == s.index).cloned().collect();
+    let max_cad = 50.min(fps * 2);
+    let mut raw = Vec::new();
+    for k in 0..shots.len() {
+        let sr: Vec<Run> = runs.iter().filter(|r| r.shot == k).cloned().collect();
         if sr.len() >= 3 {
-            raw_groups.extend(cadence_groups(&sr, fps, max_cad));
+            raw.extend(cadence_groups(&sr, fps, max_cad));
         }
     }
-    let filtered: Vec<Cadence> = raw_groups
+    let groups = collapse_families(merge_groups(raw, (fps as f64 * 1.5) as i64));
+    let in_group = |r: &Run| groups.iter().any(|g| g.runs.iter().any(|x| x.start == r.start));
+
+    let mut review: Vec<Marker> = Vec::new();
+    for r in runs.iter().filter(|r| !in_group(r)) {
+        let extra = r.end - r.start + 1;
+        let maxd = (r.start..=r.end).map(|f| m[(f - 1) as usize].mad).fold(0.0, f64::max);
+        let mut mk = if extra >= 2 {
+            Marker::new(Kind::Hold, r.start, r.end, "Freeze / frame hold", format!("{extra} copies of the frame before ({} identical frames), max difference {maxd:.3}", extra + 1))
+        } else {
+            Marker::new(Kind::Repeat, r.start, r.end, "Repeated frame", format!("copy of the frame before, difference {maxd:.3}"))
+        };
+        mk.runs = vec![(r.start, r.end)];
+        if extra == 1 {
+            let p = &m[(r.start - 1) as usize];
+            mk.rel = Some((p.context_median, p.context_count, if p.context_median > 0.0 { p.mad / p.context_median } else { f64::NAN }));
+        }
+        review.push(mk);
+    }
+    for g in &groups {
+        let mut mk = Marker::new(Kind::Cadence, g.start, g.end, format!("Repeated-frame cadence: {}", g.pattern), format!("{} repeats, every ~{} frames ({})", g.runs.len(), g.interval, if g.runs.len() >= 4 { "confirmed" } else { "probable" }));
+        mk.runs = g.runs.iter().map(|r| (r.start, r.end)).collect();
+        mk.interval = Some(g.interval);
+        review.push(mk);
+    }
+    let posters: Vec<PhaseSector> = phases.iter().filter(|p| p.is_poster()).copied().collect();
+    let drops: Vec<PhaseSector> = phases.iter().filter(|p| !p.is_poster()).copied().collect();
+    let base_markers = review_base(review.into_iter().chain(spatial).collect(), &shots, &phases, fps);
+    let markers = final_markers(base_markers, &posters, &drops, &shots, fps);
+
+    let mut events: Vec<Event> = markers
         .into_iter()
-        // Trois répétitions suffisent si elles sont nettes (écart faible ou copies exactes), ou au
-        // rythme d'une conversion (une par seconde, 24 dans 25).
-        .filter(|g| g.runs.len() >= 4 || (g.runs.len() >= 3 && (g.max_mad <= weak_max || g.runs.iter().all(|r| r.exact) || (g.interval - fps).abs() <= 1)))
-        .collect();
-    let merged = merge_groups(filtered, (fps_real * 1.5) as i64);
-    let mut cadences = merge_overlapping(collapse_families(merged));
-
-    // Une répétition isolée au rythme d'une cadence du même plan en fait partie (un seul défaut,
-    // pas une cadence plus une « image répétée »).
-    let mut absorbed: HashSet<usize> = HashSet::new();
-    for g in cadences.iter_mut() {
-        loop {
-            let ids = g.ids();
-            let fits = |r: &RepeatRun| {
-                r.shot == g.shot
-                    && !ids.contains(&r.id)
-                    && g.run_lens.contains(&r.total)
-                    && g.runs.iter().any(|x| (1..=3).any(|k: i64| ((r.start - x.start).abs() - k * g.interval).abs() <= 1))
+        .map(|mk| {
+            let (check, sev, exp) = match mk.kind {
+                Kind::Repeat | Kind::Complex => ("temporal.repeat", Severity::Warning, false),
+                Kind::Hold => ("temporal.hold", Severity::Warning, false),
+                Kind::Cadence | Kind::Poster => ("temporal.cadence", Severity::Warning, false),
+                Kind::Drop => ("temporal.dropped_cadence", Severity::Warning, true),
+                Kind::Black if mk.inserted => ("temporal.single_frame", Severity::Warning, false),
+                Kind::Black => ("temporal.dark_segment", Severity::Info, false),
+                Kind::DarkInsert | Kind::Flash => ("temporal.single_frame", Severity::Warning, false),
             };
-            let Some(r) = runs.iter().find(|r| !absorbed.contains(&r.id) && fits(r)) else { break };
-            absorbed.insert(r.id);
-            g.start = g.start.min(r.start);
-            g.end = g.end.max(r.end);
-            g.max_mad = g.max_mad.max(r.max_mad);
-            g.runs.push(r.clone());
-            g.runs.sort_by_key(|x| x.start);
-        }
-    }
-    let cadences = merge_overlapping(cadences);
-
-    let mut in_cadence: HashSet<usize> = HashSet::new();
-    for g in &cadences {
-        in_cadence.extend(g.ids());
-        let lens: Vec<String> = g.run_lens.iter().map(|l| l.to_string()).collect();
-        // Le défaut couvre le plan quand la cadence va d'un bout à l'autre (moins d'un intervalle
-        // et demi de chaque côté) ; chaque copie reste repérée (occurrences).
-        let (mut start, mut end) = (g.start, g.end);
-        if let Some(sh) = shots.iter().find(|s| s.index == g.shot) {
-            let slack = g.interval * 3 / 2;
-            if g.start - sh.start <= slack && sh.end - g.end <= slack {
-                (start, end) = (sh.start, sh.end);
-            }
-        }
-        events.push(Event {
-            check: "temporal.cadence".into(),
-            severity: Severity::Warning,
-            start_frame: start,
-            end_frame: end,
-            tc_in: tc(start),
-            tc_out: tc(end),
-            // Une cadence parfaitement régulière (animation en 2) n'est pas « irrégulière ».
-            label: if g.pattern.starts_with("each image held") { format!("Regular cadence: {}", g.pattern) } else { format!("Irregular cadence: {}", g.pattern) },
-            detail: format!(
-                "{} repeats of {} frames, every ~{} frames ({})",
-                g.runs.len(),
-                lens.join("/"),
-                g.interval,
-                if g.runs.len() >= 4 { "confirmed" } else { "probable" }
-            ),
-            experimental: false,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: g.runs.iter().map(|r| (r.start, r.end)).collect(),
-        });
-    }
-
-    // Images sautées à intervalle régulier (ex. 30 i/s posé en 25 : une image sur cinq disparaît).
-    // Signe : un pic de mouvement régulier, sans répétition.
-    for s in &shots {
-        let spikes: Vec<i64> = ((s.start + 1)..=s.end)
-            .filter(|&f| {
-                let (m, lm) = (a.mad(f).unwrap_or(0.0), a.local_median(f, 6));
-                lm >= 0.3 && m >= lm * st.drop_spike_factor && m < shot_thr
-            })
-            .collect();
-        let mut used = vec![false; spikes.len()];
-        for i in 0..spikes.len().saturating_sub(3) {
-            if used[i] {
-                continue;
-            }
-            let base = spikes[i + 1] - spikes[i];
-            // Seuls les écarts des conversions courantes (30->25, 30->24, 60->50) sont retenus.
-            if !(4..=6).contains(&base) {
-                continue;
-            }
-            let mut chain = vec![i];
-            for j in (i + 1)..spikes.len() {
-                // Un pic manqué (mouvement faible) est toléré : écart de 1 à 3 périodes.
-                let iv = spikes[j] - spikes[*chain.last().unwrap()];
-                if (1..=3).any(|k| (iv - k * base).abs() <= 1) {
-                    chain.push(j);
-                } else if iv > 3 * base + 1 {
-                    break;
-                }
-            }
-            if chain.len() >= 6 {
-                chain.iter().for_each(|&k| used[k] = true);
-                let (a0, a1) = (spikes[chain[0]], spikes[*chain.last().unwrap()]);
-                // Une chaîne contenue dans une autre déjà signalée n'apporte rien. Une cadence de
-                // répétitions sur le même passage est le même défaut (retime) : elle suffit.
-                if events.iter().any(|e: &Event| e.check == "temporal.dropped_cadence" && e.start_frame <= a0 && e.end_frame >= a1) {
-                    continue;
-                }
-                if events.iter().any(|e: &Event| e.check == "temporal.cadence" && e.start_frame <= a1 && e.end_frame >= a0 && e.start_frame >= s.start && e.end_frame <= s.end) {
-                    continue;
-                }
-                let jumps: Vec<(i64, i64)> = chain.iter().map(|&k| (spikes[k], spikes[k])).collect();
-                let slack = base * 3 / 2;
-                let (a0, a1) = if a0 - s.start <= slack && s.end - a1 <= slack { (s.start, s.end) } else { (a0, a1) };
-                let hint = if base == 5 && fps == 25 { " (30 fps in 25?)" } else { "" };
-                events.push(Event {
-                    check: "temporal.dropped_cadence".into(),
-                    severity: Severity::Warning,
-                    start_frame: a0,
-                    end_frame: a1,
-                    tc_in: tc(a0),
-                    tc_out: tc(a1),
-                    label: format!("Frames dropped at regular intervals{hint}"),
-                    detail: format!("{} jumps, every ~{} frames", chain.len(), base),
-                    experimental: true,
-                    track: None,
-                    channel: None,
-                    thumbnail: None,
-                    id: 0,
-                    ignored: false,
-                    occurrences: jumps,
-                });
-            }
-        }
-    }
-
-    let by_shot: HashMap<usize, Vec<&Cadence>> = cadences.iter().fold(HashMap::new(), |mut m, g| {
-        m.entry(g.shot).or_default().push(g);
-        m
-    });
-    // Un défaut de répétition commence à la première copie (A-B-B-C : le second B), pas à l'image
-    // d'origine : c'est l'image à remplacer dans un montage.
-    // Copies contenues dans un plan très court : c'est le même défaut (images insérées).
-    let micro: Vec<(i64, i64)> = events.iter().filter(|e| e.check == "temporal.micro_shot").map(|e| (e.start_frame, e.end_frame)).collect();
-    for r in runs.iter().filter(|r| !in_cadence.contains(&r.id) && !micro.iter().any(|(x, y)| r.start >= *x && r.end <= *y)) {
-        let first_copy = r.start;
-        // Une image unie tenue (noir, gris, slug) n'est pas un arrêt sur image : l'amorce noire
-        // d'un master ne doit pas le faire échouer (le noir est déjà signalé par dark_segment).
-        let flat = (r.start - 1..=r.end).all(|f| a.std.get(f.max(0) as usize).is_some_and(|sd| *sd < UNIFORM_STD));
-        if flat {
-            continue;
-        }
-        if r.total >= st.hold_min_frames {
-            events.push(Event {
-                check: "temporal.hold".into(),
-                severity: Severity::Error,
-                start_frame: first_copy,
-                end_frame: r.end,
-                tc_in: tc(first_copy),
-                tc_out: tc(r.end),
-                label: "Freeze / frame hold".into(),
-                detail: format!("{} copies of the frame before ({} identical frames), max difference {:.4}", r.total - 1, r.total, r.max_mad),
-                experimental: false,
+            Event {
+                check: check.into(),
+                severity: sev,
+                start_frame: mk.start,
+                end_frame: mk.end,
+                tc_in: tc(mk.start),
+                tc_out: tc(mk.end),
+                label: mk.label,
+                detail: mk.detail,
+                experimental: exp,
                 track: None,
                 channel: None,
                 thumbnail: None,
                 id: 0,
                 ignored: false,
-                occurrences: Vec::new(),
-            });
-        } else {
-            let redundant = by_shot
-                .get(&r.shot)
-                .map(|gs| gs.iter().any(|g| r.start >= g.start - 2 && r.end <= g.end + 2))
-                .unwrap_or(false);
-            if !redundant {
-                events.push(Event {
-                    check: "temporal.repeat".into(),
-                    severity: Severity::Warning,
-                    start_frame: first_copy,
-                    end_frame: r.end,
-                    tc_in: tc(first_copy),
-                    tc_out: tc(r.end),
-                    label: if r.total == 2 { "Repeated frame".into() } else { "Short repeated run".into() },
-                    detail: if r.total == 2 { format!("copy of the frame before, max difference {:.4}", r.max_mad) } else { format!("{} copies of the frame before ({} identical frames), max difference {:.4}", r.total - 1, r.total, r.max_mad) },
-                    experimental: false,
-                    track: None,
-                    channel: None,
-                    thumbnail: None,
-                    id: 0,
-                    ignored: false,
-                    occurrences: Vec::new(),
-                });
+                occurrences: if mk.runs.len() > 1 { mk.runs } else { Vec::new() },
             }
+        })
+        .collect();
+    events.sort_by_key(|e| e.start_frame);
+    TemporalResult { events, shot_count: shots.len(), shots, median_mad: med }
+}
+
+/// Présentation (script 11.4, `Get-Review89Base`) : répétitions couvertes par du noir retirées ;
+/// deux répétitions nettes à une seconde d'écart dans un plan court = cadence ; une cadence
+/// régulière qui finit près d'un bord du plan s'étend jusqu'à lui (zone à revoir, pas de copie
+/// inventée).
+fn review_base(original: Vec<Marker>, shots: &[(i64, i64)], phases: &[PhaseSector], fps: i64) -> Vec<Marker> {
+    let blacks: Vec<(i64, i64)> = original.iter().filter(|m| m.kind == Kind::Black).map(|m| (m.start, m.end)).collect();
+    let remaining = original.into_iter().filter(|m| !(matches!(m.kind, Kind::Hold | Kind::Repeat) && blacks.iter().any(|b| b.0 < m.start && b.1 >= m.end)));
+    let mut result = Vec::new();
+    let mut by_shot: Vec<Vec<Marker>> = vec![Vec::new(); shots.len()];
+    for m in remaining {
+        match shot_of(shots, m.start, m.end) {
+            Some(k) => by_shot[k].push(m),
+            None => result.push(m),
         }
     }
-    events.sort_by_key(|e| e.start_frame);
-    TemporalResult { events, shots: shots.iter().map(|s| (s.start, s.end)).collect(), shot_count: shots.len(), median_mad: med }
+    for (k, mut items) in by_shot.into_iter().enumerate() {
+        let shot = shots[k];
+        items.sort_by_key(|m| (m.start, m.end));
+        let other_phase: Vec<&PhaseSector> = phases.iter().filter(|p| p.start <= shot.1 && p.end >= shot.0).collect();
+        let temporal: Vec<&Marker> = items.iter().filter(|m| m.kind.temporal()).collect();
+        if temporal.len() == 2 && items.len() == 2 && other_phase.is_empty() {
+            let (x, y) = (temporal[0], temporal[1]);
+            let period = y.start - x.start;
+            let strong = |m: &Marker| m.rel.is_some_and(|(med, cnt, ratio)| cnt >= 4 && med >= 0.06 && ratio <= 0.15);
+            if x.kind == Kind::Repeat && y.kind == Kind::Repeat && x.end == x.start && y.end == y.start && [24, 25, 30].contains(&fps) && (period - fps).abs() <= 1 && x.start - period <= shot.0 && y.start + period > shot.1 && strong(x) && strong(y) {
+                let mut mk = Marker::new(Kind::Cadence, shot.0, shot.1, "Repeated-frame cadence: possible near-one-second repeat in a short shot", format!("two repeats only, {period} frames apart; no room for another in the shot"));
+                mk.runs = vec![(x.start, x.end), (y.start, y.end)];
+                mk.interval = Some(period);
+                result.push(mk);
+                continue;
+            }
+        }
+        for i in 0..items.len() {
+            let m = &items[i];
+            if m.kind != Kind::Cadence || m.interval.is_none() || m.runs.len() < 3 {
+                result.push(m.clone());
+                continue;
+            }
+            let gaps: Vec<i64> = m.runs.windows(2).map(|w| w[1].0 - w[0].0).collect();
+            let (min_gap, max_gap) = (*gaps.iter().min().unwrap(), *gaps.iter().max().unwrap());
+            if min_gap < 1 || max_gap - min_gap > 1 {
+                result.push(m.clone());
+                continue;
+            }
+            let (mut start, mut end) = (m.start, m.end);
+            if m.start - shot.0 <= max_gap {
+                let blocked = items.iter().enumerate().any(|(j, o)| j != i && o.start < m.start && o.end >= shot.0);
+                let phase_blocked = other_phase.iter().any(|p| p.start < m.start && p.end >= shot.0);
+                if !blocked && !phase_blocked {
+                    start = shot.0;
+                }
+            }
+            if shot.1 - m.end < max_gap {
+                let blocked = items.iter().enumerate().any(|(j, o)| j != i && o.start <= shot.1 && o.end > m.end);
+                let phase_blocked = other_phase.iter().any(|p| p.start <= shot.1 && p.end > m.end);
+                if !blocked && !phase_blocked {
+                    end = shot.1;
+                }
+            }
+            let mut mk = m.clone();
+            mk.start = start;
+            mk.end = end;
+            result.push(mk);
+        }
+    }
+    result
+}
+
+/// Marqueurs finaux (script 11.4, `Get-Temporal89Markers`) : secteurs de posterisation regroupés
+/// par plan (avec les répétitions qu'ils expliquent), images retirées, puis passages denses
+/// d'alertes temporelles regroupés en « motif complexe ».
+fn final_markers(original: Vec<Marker>, posters: &[PhaseSector], drops: &[PhaseSector], shots: &[(i64, i64)], fps: i64) -> Vec<Marker> {
+    struct PGroup {
+        shot: usize,
+        period: i64,
+        start: i64,
+        end: i64,
+        spans: Vec<PhaseSector>,
+    }
+    let mut used = vec![false; original.len()];
+    let mut result: Vec<Marker> = Vec::new();
+    // Groupes : même plan, même période, trou d'une seconde au plus.
+    let mut groups: Vec<PGroup> = Vec::new();
+    let mut sorted: Vec<PhaseSector> = posters.to_vec();
+    sorted.sort_by_key(|p| (p.start, p.end));
+    for p in sorted {
+        let Some(k) = shots.iter().position(|s| p.start >= s.0 && p.end <= s.1) else { continue };
+        match groups.last_mut() {
+            Some(g) if g.shot == k && g.period == p.period && p.start - g.end - 1 <= fps => {
+                g.end = p.end;
+                g.spans.push(p);
+            }
+            _ => groups.push(PGroup { shot: k, period: p.period, start: p.start, end: p.end, spans: vec![p] }),
+        }
+    }
+    for g in groups {
+        let shot = shots[g.shot];
+        let mut repeat_phase = std::collections::HashSet::new();
+        let mut covered = 0;
+        for p in &g.spans {
+            covered += p.end - p.start + 1;
+            for f in p.start + 1..=p.end {
+                if f % p.period != p.phase {
+                    repeat_phase.insert(f);
+                }
+            }
+        }
+        let mut members: Vec<(i64, i64)> = Vec::new();
+        for (i, m) in original.iter().enumerate() {
+            if used[i] || !m.kind.temporal() || m.start < shot.0 || m.end > shot.1 {
+                continue;
+            }
+            let frames: Vec<i64> = if m.runs.is_empty() { (m.start..=m.end).collect() } else { m.runs.iter().flat_map(|r| r.0..=r.1).collect() };
+            if !frames.is_empty() && frames.iter().all(|f| repeat_phase.contains(f)) {
+                used[i] = true;
+                members.extend(if m.runs.is_empty() { vec![(m.start, m.end)] } else { m.runs.clone() });
+            }
+        }
+        let rate = fps as f64 / g.period as f64;
+        let coverage = 100.0 * covered as f64 / (shot.1 - shot.0 + 1) as f64;
+        let (mut rs, mut re) = (g.start, g.end);
+        if coverage >= 80.0 {
+            if g.start - shot.0 < g.period {
+                let conflict = original.iter().enumerate().any(|(i, o)| !used[i] && o.start < g.start && o.end >= shot.0) || drops.iter().any(|d| d.start < g.start && d.end >= shot.0);
+                if !conflict {
+                    rs = shot.0;
+                }
+            }
+            if shot.1 - g.end < g.period {
+                let conflict = original.iter().enumerate().any(|(i, o)| !used[i] && o.start <= shot.1 && o.end > g.end) || drops.iter().any(|d| d.start <= shot.1 && d.end > g.end);
+                if !conflict {
+                    re = shot.1;
+                }
+            }
+        }
+        let mut mk = Marker::new(
+            Kind::Poster,
+            rs,
+            re,
+            format!("Periodic pattern: posterization or retime (~{rate:.2} fps effective)"),
+            format!(
+                "one new image every {} frames, {} window(s), {coverage:.0} % of the shot; intent unknown{}",
+                g.period,
+                g.spans.len(),
+                if members.is_empty() { String::new() } else { format!(", {} repeat(s) included", members.len()) }
+            ),
+        );
+        members.sort();
+        mk.runs = members;
+        result.push(mk);
+    }
+    for p in drops {
+        let origin = if fps == 24 && p.period == 24 { 25 } else { 30 };
+        let mut mk = Marker::new(Kind::Drop, p.start, p.end, format!("Periodic motion peaks (possible {origin} to {fps} fps conversion)"), format!("one jump every {} frames, {:.0} % of cycles; motion peaks only, source rate not confirmed", p.period, 100.0 * p.support));
+        mk.interval = Some(p.period);
+        result.push(mk);
+    }
+    for (i, m) in original.into_iter().enumerate() {
+        if !used[i] {
+            result.push(m);
+        }
+    }
+    // Passages denses d'alertes temporelles d'un plan : un seul repère « motif complexe ».
+    result.sort_by_key(|m| (m.start, m.end, m.kind));
+    let mut output = Vec::new();
+    let mut by_shot: Vec<Vec<Marker>> = vec![Vec::new(); shots.len()];
+    for m in result {
+        match (m.kind.temporal(), shot_of(shots, m.start, m.end)) {
+            (true, Some(k)) => by_shot[k].push(m),
+            _ => output.push(m),
+        }
+    }
+    for items in by_shot {
+        let mut cluster: Vec<Marker> = Vec::new();
+        let mut last_end = -1;
+        for m in items {
+            if !cluster.is_empty() && m.start - (last_end + 1) > fps {
+                flush_cluster(std::mem::take(&mut cluster), &mut output, fps);
+                last_end = -1;
+            }
+            last_end = last_end.max(m.end);
+            cluster.push(m);
+        }
+        flush_cluster(cluster, &mut output, fps);
+    }
+    output
+}
+
+fn flush_cluster(cluster: Vec<Marker>, out: &mut Vec<Marker>, fps: i64) {
+    if cluster.is_empty() {
+        return;
+    }
+    let a = cluster[0].start;
+    let b = cluster.iter().map(|m| m.end).max().unwrap();
+    let mut kinds: Vec<Kind> = cluster.iter().map(|m| m.kind).collect();
+    kinds.sort();
+    kinds.dedup();
+    let seconds = (b - a + 1) as f64 / fps as f64;
+    let n = cluster.len();
+    if ((n >= 8 && kinds.len() >= 2) || n >= 12) && n as f64 / seconds.max(1.0) >= 0.8 {
+        let mut mk = Marker::new(Kind::Complex, a, b, "Complex temporal pattern (manual review)", format!("{n} repeat markers in {seconds:.1} s"));
+        mk.runs = cluster.iter().map(|m| (m.start, m.end)).collect();
+        out.push(mk);
+    } else {
+        out.extend(cluster);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn frame(v: u8, noise: u64) -> Vec<u8> {
-        // Image texturée qui change à chaque appel (bruit pseudo-aléatoire déterministe).
-        (0..SMALL_W * SMALL_H)
-            .map(|i| {
-                let h = (i as u64).wrapping_mul(2654435761).wrapping_add(noise.wrapping_mul(7919)) % 5;
-                // Dégradé fixe : une vraie image n'est jamais uniforme.
-                v.saturating_add(h as u8 + (i % SMALL_W / 8) as u8)
+    fn pair(mad: f64, local: f64, changed: f64) -> Pair {
+        Pair::new(mad, local, changed)
+    }
+
+    fn statuses(m: &[Pair]) -> Vec<&'static str> {
+        m.iter().map(|p| p.status.name()).collect()
+    }
+
+    // Tests repris du script 11.4 (`Stream256.SelfTest`, `TestBlocks`, `Temporal87.SelfTest`).
+
+    #[test]
+    fn arret_borne_et_creux_isole() {
+        let mut m: Vec<Pair> = (0..32).map(|_| pair(3.0, 10.0, 0.2)).collect();
+        for p in &mut m[8..=14] {
+            *p = pair(0.5, 0.9, 0.0008);
+        }
+        m[23] = pair(0.1, 0.6, 0.0001);
+        decide(&mut m, &[(0, 32)], 24);
+        assert!(m[8..=14].iter().all(|p| p.status == Status::RepeatVisual), "{:?}", statuses(&m));
+        assert_eq!(m[23].status, Status::RepeatVisual);
+    }
+
+    #[test]
+    fn arret_naturel_d_un_cote_n_est_pas_une_repetition() {
+        let mut m: Vec<Pair> = (0..24).map(|i| if i < 10 { pair(2.0, 8.0, 0.1) } else { pair(0.30, 0.8, 0.001) }).collect();
+        decide(&mut m, &[(0, 24)], 24);
+        assert!(!m.iter().any(|p| p.status.is_repeat()));
+    }
+
+    #[test]
+    fn plan_presque_plat_rien() {
+        let mut m: Vec<Pair> = (0..40).map(|_| pair(0.30, 0.8, 0.001)).collect();
+        m[8].mad = 0.26;
+        m[17].mad = 0.27;
+        m[25].mad = 0.25;
+        decide(&mut m, &[(0, 40)], 24);
+        assert!(!m.iter().any(|p| p.status.is_repeat()));
+    }
+
+    #[test]
+    fn cadence_faible_huit_cycles_contre_trois() {
+        let mut m: Vec<Pair> = (0..44).map(|_| pair(0.50, 1.0, 0.001)).collect();
+        for i in (1..=29).step_by(4) {
+            m[i].mad = 0.35;
+        }
+        decide(&mut m, &[(0, 44)], 24);
+        assert!((1..=29).step_by(4).all(|i| m[i].status == Status::RepeatPeriodic), "{:?}", statuses(&m));
+        let mut m: Vec<Pair> = (0..24).map(|_| pair(0.50, 1.0, 0.001)).collect();
+        for i in (1..=9).step_by(4) {
+            m[i].mad = 0.35;
+        }
+        decide(&mut m, &[(0, 24)], 24);
+        assert!(!m.iter().any(|p| p.status.is_repeat()));
+    }
+
+    #[test]
+    fn egalite_au_bord_et_plan_uni() {
+        let mut m: Vec<Pair> = (0..20).map(|i| if i < 7 { pair(2.0, 8.0, 0.1) } else { pair(0.0, 0.0, 0.0) }).collect();
+        decide(&mut m, &[(0, 11), (12, 20)], 24);
+        assert!(m[7..=10].iter().all(|p| p.status == Status::RepeatGrayZero), "{:?}", statuses(&m));
+        assert_eq!(m[11].status, Status::Cut);
+        assert!(!m[12..].iter().any(|p| p.status.is_repeat()));
+    }
+
+    #[test]
+    fn bloc_a_sortie_progressive() {
+        let mut m: Vec<Pair> = (0..40).map(|i| if i < 12 { pair(12.0, 80.0, 0.03) } else { pair(0.70, 30.0, 0.03) }).collect();
+        for (i, p) in m.iter_mut().enumerate().take(19).skip(12) {
+            *p = pair(0.52, if i == 18 { 2.19 } else { 0.90 }, 0.001);
+        }
+        decide(&mut m, &[(0, 40)], 24);
+        validate_blocks(&mut m, &[(0, 40)], &[]);
+        assert!(m[12..19].iter().all(|p| p.status == Status::RepeatBlock), "{:?}", statuses(&m));
+    }
+
+    #[test]
+    fn arret_naturel_en_bloc_refuse() {
+        let mut m: Vec<Pair> = (0..40).map(|i| if i < 12 { pair(12.0, 80.0, 0.2) } else { pair(0.52, 1.0, 0.001) }).collect();
+        decide(&mut m, &[(0, 40)], 24);
+        validate_blocks(&mut m, &[(0, 40)], &[]);
+        assert!(!m.iter().any(|p| p.status.is_repeat()));
+    }
+
+    fn poster_then_block(n: usize) -> Vec<Pair> {
+        (0..n).map(|i| if i < 24 && (i + 1) % 3 == 0 { pair(1.5, 30.0, 0.1) } else { pair(0.38, 1.0, 0.001) }).collect()
+    }
+
+    #[test]
+    fn posterisation_jusqu_a_la_coupe() {
+        let mut m = poster_then_block(60);
+        m[27].local = 1.6;
+        m[54] = pair(75.0, 100.0, 0.9);
+        let phases = [PhaseSector { start: 0, end: 26, period: 3, phase: 0, cycles: 9, score: 1.0, support: 1.0, high: 1.5, low: 0.38, kind: PhaseKind::Poster }];
+        let shots = [(0, 54), (55, 60)];
+        decide(&mut m, &shots, 24);
+        validate_blocks(&mut m, &shots, &phases);
+        assert!(m[24..54].iter().all(|p| p.status == Status::RepeatBlock), "{:?}", statuses(&m));
+        assert_eq!(m[54].status, Status::Cut);
+        // La même suite finie par un bord de plage arbitraire (pas une coupe) : rien.
+        let mut t = poster_then_block(54);
+        decide(&mut t, &[(0, 54)], 24);
+        validate_blocks(&mut t, &[(0, 54)], &phases);
+        assert!(!t[24..54].iter().any(|p| p.status.is_repeat()));
+    }
+
+    #[test]
+    fn motifs_periodiques() {
+        let n = 96i64;
+        let lm: Vec<f64> = (1..n).map(|i| if i % 3 == 0 { 1.5 } else { 0.20 }).collect();
+        let p = scan_poster(&lm, &[(0, n - 1)], 6, false);
+        assert!(p.len() == 1 && p[0].period == 3 && p[0].end - p[0].start >= 85, "{p:?}");
+        let lm: Vec<f64> = (1..n).map(|i| if i % 3 == 0 { 0.235 } else { 0.20 }).collect();
+        let w = scan_weak_poster(&lm, &[(0, n - 1)], &[]);
+        assert!(w.len() == 1 && w[0].period == 3, "{w:?}");
+        let lm: Vec<f64> = (1..n).map(|i| if i % 4 == 0 { 2.0 } else { 1.0 }).collect();
+        assert!(scan_poster(&lm, &[(0, n - 1)], 6, false).is_empty());
+        let d = scan_drops(&lm, &[(0, n - 1)], 24);
+        assert!(!d.is_empty() && d[0].period == 4, "{d:?}");
+        let lm = vec![0.05; (n - 1) as usize];
+        assert!(scan_drops(&lm, &[(0, n - 1)], 24).is_empty());
+        assert!(scan_poster(&lm, &[(0, n - 1)], 6, false).is_empty());
+        // Plan court : 4 cycles forts récupérés.
+        let lm: Vec<f64> = (1..=13).map(|i| if i % 3 == 1 { 2.0 } else { 0.2 }).collect();
+        assert!(scan_poster(&lm, &[(0, 13)], 6, false).is_empty());
+        let r = scan_poster(&lm, &[(0, 13)], 4, true);
+        assert!(r.len() == 1 && r[0].period == 3, "{r:?}");
+    }
+
+    fn texture(w: usize, h: usize, pos: f64) -> Vec<u8> {
+        (0..w * h)
+            .map(|p| {
+                let (x, y) = ((p % w) as f64, (p / w) as f64);
+                (110.0 + 50.0 * ((x + pos) * std::f64::consts::TAU / 40.0).sin() + 30.0 * (y * std::f64::consts::TAU / 37.0).cos()) as u8
             })
             .collect()
     }
 
-    /// Amorce noire (images identiques et uniformes) : pas un arrêt sur image.
+    /// Chaîne complète sur des images : panoramique avec un arrêt de 10 images.
     #[test]
-    fn noir_tenu_n_est_pas_un_arret() {
-        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(100, i)).collect();
-        for k in 20..45 {
-            f[k] = vec![16u8; SMALL_W * SMALL_H];
-        }
-        let ev = run(&f, &Settings::clean());
-        assert!(!ev.iter().any(|e| e.0 == "temporal.hold" || e.0 == "temporal.repeat"), "{ev:?}");
-    }
-
-    #[test]
-    fn hold_detecte() {
-        let st = Settings::clean();
-        let mut a = TemporalAnalyzer::new(&st);
-        for i in 0..40u64 {
-            let n = if (20..27).contains(&i) { 20 } else { i };
-            a.push(&frame(100, n));
-        }
-        let r = analyze(&a, &st, 25.0, TcBase { fps: 25, drop: false }, 0);
-        let h: Vec<_> = r.events.iter().filter(|e| e.check == "temporal.hold").collect();
-        assert_eq!(h.len(), 1);
-        // Images 20 à 26 identiques : les copies sont 21 à 26.
-        assert_eq!((h[0].start_frame, h[0].end_frame), (21, 26));
-    }
-
-    /// Plan sombre qui bouge lentement : environ 8 % des points changent d'un niveau à chaque image
-    /// (écart moyen 0,08, sous le seuil GOP de 0,12). Pas une répétition ; un vrai arrêt au milieu
-    /// reste un arrêt.
-    #[test]
-    fn plan_sombre_lent_sans_fausse_repetition() {
-        let st = Settings::gop();
-        let mut a = TemporalAnalyzer::new(&st);
-        let n = SMALL_W * SMALL_H;
-        let mut img = vec![20u8; n];
-        for i in 0..120usize {
-            let held = (60..70).contains(&i);
-            if !held {
-                for k in 0..n / 12 {
-                    let p = (k * 12 + i * 7) % n;
-                    img[p] = if img[p] == 20 { 21 } else { 20 };
-                }
+    fn panoramique_avec_arret() {
+        let (w, h) = (320usize, 180usize);
+        let mut a = TemporalAnalyzer::new(w, h, 1.0);
+        let mut pos = 0.0;
+        for i in 0..120 {
+            if !(60..70).contains(&i) {
+                pos += 2.0;
             }
-            let shaded: Vec<u8> = img.iter().enumerate().map(|(p, v)| v + (p % SMALL_W / 8) as u8).collect();
-            a.push(&shaded);
+            a.push(&texture(w, h, pos));
         }
-        let r = analyze(&a, &st, 25.0, TcBase { fps: 25, drop: false }, 0);
-        let rep: Vec<_> = r.events.iter().filter(|e| e.check.starts_with("temporal.")).map(|e| (e.check.clone(), e.start_frame, e.end_frame)).collect();
-        assert_eq!(rep, vec![("temporal.hold".to_string(), 60, 69)], "{rep:?}");
+        let r = analyze(&a, TcBase { fps: 25, drop: false }, 0);
+        let holds: Vec<&Event> = r.events.iter().filter(|e| e.check == "temporal.hold").collect();
+        assert_eq!(holds.len(), 1, "{:?}", r.events);
+        assert!((60..=61).contains(&holds[0].start_frame) && holds[0].end_frame == 69, "{:?}", holds[0]);
+        assert_eq!(holds[0].severity, Severity::Warning);
+        assert!(!r.events.iter().any(|e| e.check == "temporal.repeat"), "{:?}", r.events);
     }
 
-    fn run(frames: &[Vec<u8>], st: &Settings) -> Vec<(String, String, i64, i64, usize)> {
-        let mut a = TemporalAnalyzer::new(st);
-        frames.iter().for_each(|f| a.push(f));
-        let r = analyze(&a, st, 25.0, TcBase { fps: 25, drop: false }, 0);
-        r.events.into_iter().map(|e| (e.check, e.label, e.start_frame, e.end_frame, e.occurrences.len())).collect()
-    }
-
-    /// A-B-B-C : la répétition signalée est le second B.
+    /// Panoramique lent et continu : aucune répétition (le défaut de la 0.5.x sur un long métrage).
     #[test]
-    fn la_copie_est_signalee_pas_l_original() {
-        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(100, i)).collect();
-        f[31] = f[30].clone();
-        let ev = run(&f, &Settings::clean());
-        assert_eq!(ev, vec![("temporal.repeat".into(), "Repeated frame".into(), 31, 31, 0)], "{ev:?}");
-    }
-
-    /// 24 dans 25 : une copie exacte toutes les 25 images. Un seul défaut sur tout le plan, chaque
-    /// copie repérée ; trois copies suffisent.
-    #[test]
-    fn conversion_24_25_sur_tout_le_plan() {
-        let mut f: Vec<Vec<u8>> = (0..90).map(|i| frame(100, i)).collect();
-        for k in [12, 37, 62, 87] {
-            f[k] = f[k - 1].clone();
+    fn mouvement_lent_continu_sans_alerte() {
+        let (w, h) = (320usize, 180usize);
+        let mut a = TemporalAnalyzer::new(w, h, 1.0);
+        for i in 0..150 {
+            a.push(&texture(w, h, i as f64 * 0.15));
         }
-        let ev = run(&f, &Settings::gop());
-        assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!((ev[0].0.as_str(), ev[0].2, ev[0].3, ev[0].4), ("temporal.cadence", 0, 89, 4), "{ev:?}");
-        assert!(ev[0].1.contains("24 fps in 25"), "{ev:?}");
-        let ev3 = run(&f[..80], &Settings::gop());
-        assert_eq!(ev3.iter().filter(|e| e.0 == "temporal.cadence").count(), 1, "{ev3:?}");
-        assert!(!ev3.iter().any(|e| e.0 == "temporal.repeat"), "{ev3:?}");
-    }
-
-    /// Deux images rouges insérées : un seul défaut, pas aussi une « image répétée ».
-    #[test]
-    fn deux_images_unies_un_seul_defaut() {
-        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(100, i)).collect();
-        f[30] = vec![200u8; SMALL_W * SMALL_H];
-        f[31] = vec![200u8; SMALL_W * SMALL_H];
-        let ev = run(&f, &Settings::clean());
-        assert_eq!(ev, vec![("temporal.micro_shot".into(), "2 inserted flat frames (grey, colour)".into(), 30, 31, 0)], "{ev:?}");
-    }
-
-    /// Image presque noire avec du grain, dans un plan sombre (pas de saut franc).
-    #[test]
-    fn image_presque_noire_avec_grain() {
-        // Plan sombre (luma 20) : l'image insérée (luma 8) ne fait pas un saut de changement de plan.
-        let mut f: Vec<Vec<u8>> = (0..60).map(|i| frame(20, i)).collect();
-        f[30] = frame(8, 999);
-        let ev = run(&f, &Settings::clean());
-        assert!(ev.iter().any(|e| e.1 == "Isolated near-black frame" && e.2 == 30), "{ev:?}");
-        // Sans image insérée : rien.
-        let f: Vec<Vec<u8>> = (0..60).map(|i| frame(20, i)).collect();
-        assert!(run(&f, &Settings::clean()).is_empty());
+        let r = analyze(&a, TcBase { fps: 24, drop: false }, 0);
+        assert!(!r.events.iter().any(|e| e.check == "temporal.repeat" || e.check == "temporal.hold"), "{:?}", r.events);
     }
 
     #[test]
-    fn image_noire_isolee() {
-        let st = Settings::clean();
-        let mut a = TemporalAnalyzer::new(&st);
-        for i in 0..30u64 {
-            if i == 15 {
-                a.push(&vec![0u8; SMALL_W * SMALL_H]);
-            } else {
-                a.push(&frame(120, i));
-            }
-        }
-        let r = analyze(&a, &st, 25.0, TcBase { fps: 25, drop: false }, 0);
-        assert!(r.events.iter().any(|e| e.check == "temporal.single_frame" && e.start_frame == 15));
+    fn hauteur_de_decision() {
+        assert_eq!(main_height(1920, 1080, 1.0), 144);
+        assert_eq!(main_height(1920, 804, 1.0), 107);
+        assert_eq!(main_height(1440, 1080, 4.0 / 3.0), 144);
+    }
+
+    #[test]
+    fn decoupage_en_plans() {
+        let mut lm = vec![1.0; 99];
+        lm[29] = 60.0;
+        lm[31] = 60.0; // trop près de la précédente : ignorée
+        assert_eq!(build_shots(&lm, 100, 20.0), vec![(0, 29), (30, 99)]);
+    }
+
+    #[test]
+    fn arrondi_comme_dotnet() {
+        assert_eq!(round_half_even(4.5), 4);
+        assert_eq!(round_half_even(5.5), 6);
+        assert_eq!(round_half_even(5.4), 5);
     }
 }

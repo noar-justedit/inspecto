@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.0 (2026-12-08)
+
+New temporal detector, based on Manuel López's method v11.4, which he validated on a finished feature film and on a master with known defects.
+
+Changed
+- Repeated frames and freezes: a nearly identical pair of frames is only reported when it stands out clearly from the neighbouring frames of the same shot (both sides), when a regular pattern of at least 8 cycles confirms it, or when a block of at least 4 pairs stands out from both sides. Slow natural motion is no longer reported as repetition: on The Hive (87 min, ARRI Alexa), 0.5.2 reported 65 repeated frames of which 62 were false.
+- Measurements on a 256-pixel-wide grey image (display aspect ratio kept) with the worst 6 × 6 tile, plus the 64 × 36 image for shots and periodic patterns. One decoding, as before.
+- Posterization and retimes (one new image every N frames) are recognised and reported as one periodic pattern per shot, with the repeats they explain.
+- Frames dropped at regular intervals: motion peaks every 5 frames at 25 fps (30 → 25), every 4 or 24 frames at 24 fps.
+- Dense passages of temporal alerts in a shot are grouped as one "Complex temporal pattern" to review.
+- Black: runs of black or near-black frames (Info); a short black insert or dark uniform insert between two images, and isolated bright flashes, as warnings.
+- Freezes, cadences and posterization are warnings, no longer errors: they can be intentional, the QC operator decides.
+- The temporal checks have no settings any more (fixed thresholds of the method). "Very short shot" and "isolated foreign / near-black frame" are removed.
+- Shots on the timeline: blocks in alternating greys, with number and length, and the Picture line shaded by shot.
+- After the reading passes, the file list shows the current step (faces, classification…) instead of a silent 100 %.
+- Report files are named after the analysed file and the date and time (UTC), e.g. `inspecto_TheHive_20261208-1430.html`.
+- Interlacing is only measured when the file is not flagged as progressive (the measurement is slow: on a feature film, about 30 min instead of 6). A file flagged as progressive but actually interlaced is no longer reported.
+
+Validation
+- Replaying Manuel's measurement files (125,440 pairs of The Hive, 6,465 of QC_TEST_MASTER) through inspecto's decisions gives exactly his decision for every pair, the same periodic sectors, and the same final markers.
+
+## 0.5.3 (2026-12-07)
+
+Fixes from Manuel López's tests on proxies from a current shoot.
+
+Fixed
+- Loss of focus within the shot: a long out-of-focus passage was only partly reported, because one slightly sharper frame split it. The measurement is now smoothed over one second, and soft passages less than 2 s apart are reported as one. Default threshold ("Soft below") lowered from 45 % to 25 % of the shot's sharpest frames. On Manuel's proxies, out-of-focus passages of 26 s and 15 s were reported as 7.5 s and 3.6 s; they are now reported in full.
+- "Frames dropped at regular intervals" was reported on handheld shots with irregular motion. Most intervals must now be exactly the same, as with a real frame-rate conversion, and overlapping reports are merged.
+- HTML report: the sharpness score was shown as 0.
+- When FFmpeg can no longer be found (app opened from the disk image and the disk image ejected, app replaced while running), every file failed with "No such file or directory". inspecto now looks for FFmpeg again before each analysis, and the message gives the path that was expected.
+
 ## 0.5.2 (2026-12-06)
 
 Code review, fixes only.
