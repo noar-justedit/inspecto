@@ -23,7 +23,7 @@ You may replace the bundled executables with your own build: inspecto looks for 
 
 inspecto is built with eframe / egui (MIT or Apache-2.0), cpal (Apache-2.0), rfd (MIT),
 serde, serde_json and anyhow (MIT or Apache-2.0), genpdf, printpdf and image (MIT or Apache-2.0,
-PDF report), rustface (BSD-2-Clause, face detection), and winresource (MIT, Windows build only). The full dependency tree (about 190 crates per platform, listed in
+PDF report), rustface (BSD-2-Clause, face detection), rayon (MIT or Apache-2.0, parallel computing), and winresource (MIT, Windows build only). The full dependency tree (about 190 crates per platform, listed in
 `Cargo.lock`) uses permissive licences only: MIT, Apache-2.0, Zlib, BSD-2/3-Clause, ISC, 0BSD,
 Unlicense, Unicode-3.0, CC0-1.0, BSL-1.0. Dual-licensed crates are used under their permissive option.
 

@@ -87,11 +87,29 @@ pub fn card_with_gap<R>(ui: &mut egui::Ui, gap: f32, add: impl FnOnce(&mut egui:
 /// Ligne en creux (liste), cliquable. La ligne est déclarée cliquable avant son contenu :
 /// les boutons posés dedans reçoivent leurs clics, la ligne reçoit les autres.
 pub fn row(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    row_progress(ui, selected, None, add)
+}
+
+/// Ligne de liste dont le fond se remplit de gauche à droite avec l'avancement (0 à 1), en bleu
+/// à 15 % sous le contenu, comme dans Presto et Ingesto.
+pub fn row_progress(ui: &mut egui::Ui, selected: bool, progress: Option<f32>, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
-        egui::Frame::new().fill(if selected { RAISE } else { INS }).corner_radius(CornerRadius::same(11)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+        let frame = egui::Frame::new().fill(if selected { RAISE } else { INS }).corner_radius(CornerRadius::same(11)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui)
+            // Place réservée sous le contenu pour le remplissage, tracé une fois la taille connue.
+            let slot = ui.painter().add(egui::Shape::Noop);
+            add(ui);
+            slot
         });
+        if let Some(p) = progress.map(|p| p.clamp(0.0, 1.0)).filter(|p| *p > 0.0) {
+            let r = frame.response.rect;
+            let fill = Rect::from_min_max(r.min, Pos2::new(r.left() + r.width() * p, r.bottom()));
+            // Coins arrondis comme la ligne, sans dépasser la moitié de la largeur remplie.
+            let left = (fill.width() / 2.0).min(11.0) as u8;
+            let right = if p >= 0.99 { left } else { 0 };
+            let radius = CornerRadius { nw: left, sw: left, ne: right, se: right };
+            ui.painter().set(frame.inner, egui::Shape::rect_filled(fill, radius, Color32::from_rgba_unmultiplied(0x4d, 0x90, 0xf0, 38)));
+        }
     })
     .response
 }

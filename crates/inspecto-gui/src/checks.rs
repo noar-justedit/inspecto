@@ -16,6 +16,8 @@ pub enum ProfileSource {
     Master,
     /// Preset n° i de la liste enregistrée.
     Custom(usize),
+    /// Preset n° i fourni avec inspecto (`preset::builtin`).
+    Builtin(usize),
 }
 
 /// Hauteur de la zone Presets (titre, preset chargé, boutons).
@@ -29,6 +31,7 @@ impl App {
             ProfileSource::Rushes => Profile::new(ProfileKind::Rushes),
             ProfileSource::Master => Profile::new(ProfileKind::Master),
             ProfileSource::Custom(i) => self.custom_profiles.get(i).map(|p| p.profile.clone()).unwrap_or_else(|| Profile::new(self.profile.kind)),
+            ProfileSource::Builtin(i) => self.builtin_presets.get(i).map(|p| p.profile.clone()).unwrap_or_else(|| Profile::new(self.profile.kind)),
         }
     }
 
@@ -304,6 +307,7 @@ impl App {
     pub fn preset_name(&self) -> Option<String> {
         match self.source {
             ProfileSource::Custom(i) => self.custom_profiles.get(i).map(|p| p.name.clone()),
+            ProfileSource::Builtin(i) => self.builtin_presets.get(i).map(|p| p.name.clone()),
             _ => None,
         }
     }
@@ -373,6 +377,7 @@ impl App {
         });
         ui.add_space(6.0);
         let mut load: Option<usize> = None;
+        let mut load_builtin: Option<usize> = None;
         let mut delete: Option<usize> = None;
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal(|ui| {
@@ -385,6 +390,17 @@ impl App {
                 let resp = button(ui, t(lang, "Load"), t(lang, "Load a saved preset"), true);
                 egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     ui.set_min_width(240.0);
+                    // Presets fournis avec inspecto : toujours là, pas de suppression.
+                    for (i, p) in self.builtin_presets.iter().enumerate() {
+                        let on = self.source == ProfileSource::Builtin(i);
+                        if ui.add(egui::Button::selectable(on, &p.name).truncate().min_size(Vec2::new(200.0, 24.0))).on_hover_text(t(lang, "Preset provided with inspecto")).clicked() {
+                            load_builtin = Some(i);
+                            ui.close();
+                        }
+                    }
+                    if !self.builtin_presets.is_empty() {
+                        ui.separator();
+                    }
                     if self.custom_profiles.is_empty() {
                         ui.label(RichText::new(t(lang, "No saved preset")).color(TEXT3));
                     }
@@ -417,6 +433,10 @@ impl App {
         });
         if let Some(i) = load {
             self.load_preset(i);
+        }
+        if let Some(p) = load_builtin.and_then(|i| self.builtin_presets.get(i).map(|p| (i, p.profile.clone()))) {
+            self.profile = p.1;
+            self.source = ProfileSource::Builtin(p.0);
         }
         if let Some(i) = delete {
             self.delete_preset(i);

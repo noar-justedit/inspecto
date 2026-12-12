@@ -15,3 +15,5 @@ image = { version = "0.23", default-features = false, features = ["jpeg"] }
 # Détection de visages (port Rust de SeetaFace, BSD-2-Clause), sans rayon ; modèle embarqué
 # depuis assets/models (1,2 Mo).
 rustface = { version = "0.1.7", default-features = false }
+# Fils de calcul permanents pour les calculs par image (MIT / Apache-2.0).
+rayon = "1.10"

@@ -2,8 +2,10 @@
 //!
 //! La pause est obtenue en cessant de lire la sortie de FFmpeg : son tuyau se remplit et
 //! FFmpeg se bloque de lui-même, sans signal système (même comportement sur Mac et Windows).
-//! Les passes courtes qui ne lisent pas image par image (loudness, phase, débit) finissent
-//! leur travail en cours.
+//! Pour la passe image, c'est immédiat (une image remplit le tuyau). Pour les passes qui
+//! n'écrivent qu'une ligne par image ou par seconde (types d'images, entrelacement, phase), le
+//! processus continue jusqu'à ce que son tuyau soit plein (quelques minutes). Les passes qui
+//! n'écrivent rien en cours de route (loudness) finissent leur travail.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -80,6 +82,16 @@ impl Meter {
         if seconds.is_finite() {
             self.pos.store(seconds.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// Position atteinte, en secondes.
+    pub fn position(&self) -> f64 {
+        f64::from_bits(self.pos.load(Ordering::Relaxed))
+    }
+
+    /// Durée totale de la passe, en secondes.
+    pub fn total(&self) -> f64 {
+        self.total
     }
 
     /// Passe terminée.

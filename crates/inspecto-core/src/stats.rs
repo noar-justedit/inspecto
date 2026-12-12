@@ -1,11 +1,15 @@
-//! Passe « mesures » : statistiques par image (signalstats, idet), zone non noire et gamut RVB.
+//! Mesures d'image : niveaux (luminance, saturation, hors plage, lignes répétées), zone non
+//! noire, gamut RVB et écrans d'avertissement, calculés par inspecto sur l'image YUV décodée une
+//! seule fois (`frames::for_each_frame`) ; entrelacement par le filtre `idet` de FFmpeg (lecture à
+//! part, seulement si le contrôle est demandé).
 //!
-//! Seulement des filtres LGPL : le FFmpeg livré avec inspecto est compilé sans `--enable-gpl`
-//! (`cropdetect`, par exemple, n'y existe pas).
+//! Seulement des filtres LGPL : le FFmpeg livré avec inspecto est compilé sans `--enable-gpl`.
 //!
-//! Une seule lecture du fichier : FFmpeg calcule les statistiques sur l'image complète et livre
-//! en parallèle une copie réduite au quart en YUV 4:4:4 16 bits, convertie en RVB ici pour
-//! mesurer les couleurs hors gamut (EBU R103 : -5 % / 105 %).
+//! - Niveaux (`frame_levels`) : mêmes valeurs, image par image, que le filtre `signalstats` de
+//!   FFmpeg 8.1 (vérifié par un test), sans son calcul de teinte inutile ici.
+//! - Zone non noire : lignes et colonnes dont la luminance moyenne dépasse `ACTIVE_LIMIT`.
+//! - Gamut (EBU R103 : -5 % / 105 %) et écrans d'avertissement : sur une copie réduite au quart
+//!   (moyennes de surface) en YUV 4:4:4 16 bits, convertie en RVB.
 
 use crate::control::Control;
 use crate::event::{runs, Event, Severity, TcCtx};
@@ -14,9 +18,36 @@ use crate::profile::Profile;
 use crate::tools::Tools;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::{BufRead, Read};
 use std::path::Path;
 use std::process::Stdio;
+
+/// Libellés des défauts de niveaux (le lecteur les reconnaît pour afficher le zébra).
+pub const CRUSHED_BLACKS: &str = "Crushed blacks";
+pub const CLIPPED_HIGHLIGHTS: &str = "Clipped highlights";
+
+/// Noir et blanc de la source, en valeurs 8 bits : 16 et 235 en plage vidéo, 0 et 255 en plage
+/// pleine (source RVB : ramenée en plage vidéo pour la mesure, voir `measure_format`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlackWhite {
+    pub black: f64,
+    pub white: f64,
+}
+
+impl BlackWhite {
+    pub fn of(v: &VideoStream) -> BlackWhite {
+        if measure_format(v).full_range { BlackWhite { black: 0.0, white: 255.0 } } else { BlackWhite { black: 16.0, white: 235.0 } }
+    }
+
+    /// Luminance (8 bits) au noir : au plus 1 niveau au-dessus (noirs bouchés).
+    pub fn at_black(&self, y: f64) -> bool {
+        y <= self.black + 1.0
+    }
+
+    /// Luminance (8 bits) au blanc : au plus 1 niveau au-dessous (blancs brûlés).
+    pub fn at_white(&self, y: f64) -> bool {
+        y >= self.white - 1.0
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct FrameStats {
@@ -30,7 +61,6 @@ pub struct FrameStats {
     pub satmax: f64,
     pub brng: f64,
     pub vrep: f64,
-    pub tout: f64,
     /// Zone non noire (x1, x2, y1, y2) : premières et dernières lignes et colonnes dont la
     /// luminance moyenne dépasse `ACTIVE_LIMIT` (même règle que le filtre cropdetect).
     pub crop: Option<(i64, i64, i64, i64)>,
@@ -109,34 +139,104 @@ pub fn measure_format(v: &VideoStream) -> MeasureFormat {
     }
 }
 
-/// Part des pixels hors gamut par excès et par défaut, sur une image YUV 4:4:4 16 bits.
-fn gamut(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> (f64, f64) {
-    let kg = 1.0 - kr - kb;
-    let rd = |plane: usize, i: usize| {
-        let o = (plane * n + i) * 2;
-        u16::from_le_bytes([buf[o], buf[o + 1]]) as f64 / 65535.0
-    };
-    let (mut over, mut under) = (0usize, 0usize);
-    for i in 0..n {
-        let (y, u, v) = (rd(0, i), rd(1, i), rd(2, i));
-        let (yy, cb, cr) = if full_range {
-            (y, u - 0.5, v - 0.5)
-        } else {
-            ((y * 255.0 - 16.0) / 219.0, (u * 255.0 - 128.0) / 224.0, (v * 255.0 - 128.0) / 224.0)
+/// Image YUV 4:4:4 16 bits (copie au quart) lue en RVB normalisé (0 à 1, hors gamut possible),
+/// selon la plage et la matrice de la source.
+struct Rgb444<'a> {
+    buf: &'a [u8],
+    n: usize,
+    full_range: bool,
+    kr: f64,
+    kb: f64,
+}
+
+impl Rgb444<'_> {
+    fn rgb(&self, i: usize) -> (f64, f64, f64) {
+        let rd = |plane: usize| {
+            let o = (plane * self.n + i) * 2;
+            u16::from_le_bytes([self.buf[o], self.buf[o + 1]]) as f64 / 65535.0
         };
+        let (y, u, v) = (rd(0), rd(1), rd(2));
+        let (yy, cb, cr) = if self.full_range { (y, u - 0.5, v - 0.5) } else { ((y * 255.0 - 16.0) / 219.0, (u * 255.0 - 128.0) / 224.0, (v * 255.0 - 128.0) / 224.0) };
+        let (kr, kb) = (self.kr, self.kb);
         let r = yy + 2.0 * (1.0 - kr) * cr;
         let b = yy + 2.0 * (1.0 - kb) * cb;
-        let g = (yy - kr * r - kb * b) / kg;
-        let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-        if mx > 1.05 {
-            over += 1;
-        }
-        if mn < -0.05 {
-            under += 1;
-        }
+        let g = (yy - kr * r - kb * b) / (1.0 - kr - kb);
+        (r, g, b)
     }
+}
+
+/// Pixel assez saturé pour compter dans un bandeau (`banner`), d'après son maximum et son
+/// minimum RVB.
+fn banner_saturated(mx: f64, mn: f64) -> bool {
+    mx >= 0.35 && mx - mn >= 0.35
+}
+
+/// Pixel assez saturé pour compter dans un écran uni (`screen`).
+fn screen_saturated(mx: f64, mn: f64) -> bool {
+    mx >= 0.12 && (mx - mn) >= 0.5 * mx
+}
+
+/// Teinte TSV en degrés (0 à 360) d'un pixel RVB de maximum `mx` et d'écart `d` > 0.
+fn hue_deg(r: f64, g: f64, b: f64, mx: f64, d: f64) -> f64 {
+    if mx == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    }
+}
+
+/// Pixel de l'image au quart en RVB normalisé, et sa teinte TSV en degrés s'il est assez saturé
+/// pour le bandeau ou l'écran (sinon NaN).
+#[derive(Clone, Copy, Default)]
+struct Px {
+    r: f64,
+    g: f64,
+    b: f64,
+    hue: f64,
+}
+
+/// Convertit l'image au quart en RVB, avec la teinte des pixels saturés : une seule fois pour le
+/// gamut, le bandeau et l'écran.
+fn to_rgb(img: &Rgb444, out: &mut Vec<Px>) {
+    use rayon::prelude::*;
+    out.resize(img.n, Px::default());
+    out.par_chunks_mut(PIXELS_PER_TASK).enumerate().for_each(|(k, chunk)| {
+        for (j, o) in chunk.iter_mut().enumerate() {
+            let (r, g, b) = img.rgb(k * PIXELS_PER_TASK + j);
+            let mut hue = f64::NAN;
+            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+            // Teinte de tous les pixels que `banner` ou `screen` liront.
+            if banner_saturated(mx, mn) || screen_saturated(mx, mn) {
+                hue = hue_deg(r, g, b, mx, mx - mn);
+            }
+            *o = Px { r, g, b, hue };
+        }
+    });
+}
+
+/// Part des pixels hors gamut par excès et par défaut, sur `n` pixels lus en RVB par `rgb` :
+/// depuis la conversion déjà faite (`to_rgb`, avertissements cochés), sinon directement depuis
+/// l'image au quart, sans tampon intermédiaire.
+fn gamut(n: usize, rgb: impl Fn(usize) -> (f64, f64, f64) + Sync) -> (f64, f64) {
+    use rayon::prelude::*;
+    // Comptes entiers par tranche de pixels, additionnés : exact quel que soit le découpage.
+    let (over, under) = (0..n)
+        .into_par_iter()
+        .with_min_len(PIXELS_PER_TASK)
+        .map(|i| {
+            let (r, g, b) = rgb(i);
+            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+            ((mx > 1.05) as usize, (mn < -0.05) as usize)
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     (over as f64 / n as f64, under as f64 / n as f64)
 }
+
+/// Taille minimale d'une tâche de calcul par pixel sur l'image au quart (en dessous, la
+/// répartition coûte plus que le calcul).
+const PIXELS_PER_TASK: usize = 16_384;
 
 /// Bandeau d'avertissement incrusté par un logiciel de montage (Premiere Pro : Warp Stabilizer
 /// « Click Analyze to begin. », « Analyzing in background », Morph Cut) : une bande de couleur
@@ -144,13 +244,7 @@ fn gamut(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> (f64, f64)
 /// entre 40 et 60 % de la hauteur, sur tout un plan (filtré dans `analyze.rs`). Mesuré sur un export UHD de Noar (Premiere, 8 déc. 2026) : bleu
 /// RVB ≈ (25, 70, 220), lignes 991 à 1120 sur 2160 (46 à 52 %), légèrement transparent (l'image
 /// passe un peu au travers), texte blanc au centre sur 11 % de la largeur.
-fn banner(buf: &[u8], w: usize, h: usize, full_range: bool, kr: f64, kb: f64) -> Option<(u16, u16, u16, f32)> {
-    let n = w * h;
-    let kg = 1.0 - kr - kb;
-    let rd = |plane: usize, i: usize| {
-        let o = (plane * n + i) * 2;
-        u16::from_le_bytes([buf[o], buf[o + 1]]) as f64 / 65535.0
-    };
+fn banner(px: &[Px], w: usize, h: usize) -> Option<(u16, u16, u16, f32)> {
     // Lignes mesurées : le milieu de l'image (bandeau entre 25 et 75 %) et une marge au-dessus et
     // au-dessous pour vérifier que la bande se détache de l'image.
     let (lo, hi) = (h * 25 / 100, h * 75 / 100);
@@ -159,26 +253,27 @@ fn banner(buf: &[u8], w: usize, h: usize, full_range: bool, kr: f64, kb: f64) ->
     // Somme des vecteurs de teinte des pixels saturés de chaque ligne.
     let mut vec_sum = vec![(0.0f64, 0.0f64); h];
     let mut hue = vec![0.0f64; h];
-    for y in h * 10 / 100..h * 90 / 100 {
-        let (mut sat, mut cx, mut cy) = (0usize, 0.0f64, 0.0f64);
-        for x in 0..w {
-            let i = y * w + x;
-            let (yy, u, v) = (rd(0, i), rd(1, i), rd(2, i));
-            let (yy, cb, cr) = if full_range { (yy, u - 0.5, v - 0.5) } else { ((yy * 255.0 - 16.0) / 219.0, (u * 255.0 - 128.0) / 224.0, (v * 255.0 - 128.0) / 224.0) };
-            let r = yy + 2.0 * (1.0 - kr) * cr;
-            let b = yy + 2.0 * (1.0 - kb) * cb;
-            let g = (yy - kr * r - kb * b) / kg;
-            let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-            if mx >= 0.35 && mx - mn >= 0.35 {
-                sat += 1;
-                // Teinte (TSV), en radians.
-                let d = mx - mn;
-                let hdeg = if mx == r { 60.0 * ((g - b) / d).rem_euclid(6.0) } else if mx == g { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) };
-                let a = hdeg.to_radians();
-                cx += a.cos();
-                cy += a.sin();
-            }
-        }
+    // Lignes indépendantes : calculées en parallèle, chacune dans le même ordre qu'en un seul fil.
+    let measured: Vec<(usize, f64, f64)> = {
+        use rayon::prelude::*;
+        (h * 10 / 100..h * 90 / 100)
+            .into_par_iter()
+            .map(|y| {
+                let (mut sat, mut cx, mut cy) = (0usize, 0.0f64, 0.0f64);
+                for p in &px[y * w..(y + 1) * w] {
+                    let (mx, mn) = (p.r.max(p.g).max(p.b), p.r.min(p.g).min(p.b));
+                    if banner_saturated(mx, mn) {
+                        sat += 1;
+                        let a = p.hue.to_radians();
+                        cx += a.cos();
+                        cy += a.sin();
+                    }
+                }
+                (sat, cx, cy)
+            })
+            .collect()
+    };
+    for (y, (sat, cx, cy)) in (h * 10 / 100..).zip(measured) {
         vec_sum[y] = (cx, cy);
         if sat as f64 >= 0.8 * w as f64 && (cx * cx + cy * cy).sqrt() >= 0.9 * sat as f64 {
             ok[y] = true;
@@ -208,9 +303,6 @@ fn banner(buf: &[u8], w: usize, h: usize, full_range: bool, kr: f64, kb: f64) ->
     None
 }
 
-/// Mesures d'une image pour les avertissements du logiciel de montage : bandeau, écran uni, image
-/// identique à la précédente.
-type WarnSample = (Option<(u16, u16, u16, f32)>, Option<(f32, f32)>, bool);
 
 /// Écran généré par un logiciel de montage à la place d'un média manquant (Premiere Pro : fond
 /// rouge en dégradé vertical, texte « Media offline » en plusieurs langues ; Resolve : fond
@@ -218,82 +310,107 @@ type WarnSample = (Option<(u16, u16, u16, f32)>, Option<(f32, f32)>, bool);
 /// (saturation TSV ≥ 0,5, valeur ≥ 0,12, à 15° près). Mesuré sur un export UHD de Noar (Premiere,
 /// 8 déc. 2026) : rouge RVB (226, 74, 76) en haut à (100, 34, 41) en bas, image fixe. Un écran
 /// gris neutre (Media Composer) n'est pas couvert.
-fn screen(buf: &[u8], n: usize, full_range: bool, kr: f64, kb: f64) -> Option<(f32, f32)> {
-    let kg = 1.0 - kr - kb;
-    let rd = |plane: usize, i: usize| {
-        let o = (plane * n + i) * 2;
-        u16::from_le_bytes([buf[o], buf[o + 1]]) as f64 / 65535.0
-    };
-    let mut bins = [0usize; 72];
-    for i in 0..n {
-        let (yy, u, v) = (rd(0, i), rd(1, i), rd(2, i));
-        let (yy, cb, cr) = if full_range { (yy, u - 0.5, v - 0.5) } else { ((yy * 255.0 - 16.0) / 219.0, (u * 255.0 - 128.0) / 224.0, (v * 255.0 - 128.0) / 224.0) };
-        let r = yy + 2.0 * (1.0 - kr) * cr;
-        let b = yy + 2.0 * (1.0 - kb) * cb;
-        let g = (yy - kr * r - kb * b) / kg;
-        let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
-        if mx >= 0.12 && (mx - mn) >= 0.5 * mx {
-            let d = mx - mn;
-            let h = if mx == r { 60.0 * ((g - b) / d).rem_euclid(6.0) } else if mx == g { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) };
-            bins[((h / 5.0) as usize).min(71)] += 1;
-        }
-    }
+fn screen(px: &[Px]) -> Option<(f32, f32)> {
+    use rayon::prelude::*;
+    let n = px.len();
+    // Histogramme entier par tranche de pixels, additionné : exact quel que soit le découpage.
+    let bins = px
+        .par_iter()
+        .with_min_len(PIXELS_PER_TASK)
+        .fold(
+            || [0usize; 72],
+            |mut bins, p| {
+                let (mx, mn) = (p.r.max(p.g).max(p.b), p.r.min(p.g).min(p.b));
+                if screen_saturated(mx, mn) {
+                    bins[((p.hue / 5.0) as usize).min(71)] += 1;
+                }
+                bins
+            },
+        )
+        .reduce(
+            || [0usize; 72],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                a
+            },
+        );
     // Teinte dominante : la fenêtre de 30° (6 cases de 5°) la plus remplie, en boucle.
     let (best, count) = (0..72).map(|k| (k, (0..6).map(|j| bins[(k + j) % 72]).sum::<usize>())).max_by_key(|x| x.1)?;
     let frac = count as f64 / n.max(1) as f64;
     (frac >= 0.7).then(|| (frac as f32, ((best as f32 * 5.0 + 15.0) % 360.0)))
 }
 
-/// Lance la passe et renvoie une mesure par image. Une passe qui échoue est une erreur :
-/// elle ne doit jamais passer pour « aucun défaut ». `idet` : détection d'entrelacement (lente,
-/// environ 5 fois la durée de la passe sur un long métrage).
-#[allow(clippy::too_many_arguments)]
-pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, window: Option<&crate::tools::Window>, ctl: &Control, meter: &crate::control::Meter, idet: bool, screens: bool) -> anyhow::Result<Vec<FrameStats>> {
-    anyhow::ensure!(v.width > 0 && v.height > 0, "video stream without dimensions");
-    let tmp = crate::tools::TempDir::new("stats")?;
-    let mf = measure_format(v);
-    let (w4, h4) = (((v.width / 4).max(2) & !1) as usize, ((v.height / 4).max(2) & !1) as usize);
-    let graph = format!(
-        "[0:{idx}]{pre}split=4[a][b][r][c];\
-         [a]signalstats=stat=tout+vrep+brng{idet},metadata=mode=print:file=stats.txt[ao];\
-         [r]extractplanes=y,{rows},bbox=min_val={lim},metadata=mode=print:file=rows.txt[ro];\
-         [c]extractplanes=y,{cols},bbox=min_val={lim},metadata=mode=print:file=cols.txt[co];\
-         [b]scale={w4}:{h4}:flags=area,format=yuv444p16le[bo]",
-        idx = v.index,
-        pre = mf.convert,
-        idet = if idet { ",idet" } else { "" },
-        lim = active_min_val(mf.depth),
-        rows = area_steps(v.width as usize, true),
-        cols = area_steps(v.height as usize, false),
-    );
-    let mut child = crate::tools::command(&tools.ffmpeg)
-        .current_dir(&tmp.0)
-        .args(crate::tools::input_opts(container, window))
-        .arg("-i")
-        .arg(crate::tools::absolute(path))
-        .args(["-filter_complex", &graph, "-map", "[ao]", "-map", "[ro]", "-map", "[co]", "-f", "null", "-", "-map", "[bo]"])
-        .args(tools.passthrough)
-        .args(["-f", "rawvideo", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let err_thread = crate::tools::collect_stderr(child.stderr.take().unwrap(), 20);
-    let n = w4 * h4;
-    let mut buf = vec![0u8; n * 3 * 2];
-    let mut gam = Vec::new();
-    // Écrans d'avertissement (contrôle optionnel) : bandeau, écran uni, image fixe.
-    let mut warn: Vec<WarnSample> = Vec::new();
-    let mut prev_y: Vec<u8> = Vec::new();
-    let mut out = child.stdout.take().unwrap();
-    let mut failure = None;
-    loop {
-        if ctl.stop_point() {
-            break;
+/// Temps de calcul des mesures de l'image, en secondes. Les niveaux tournent en même temps que
+/// le reste, qui s'enchaîne : zone non noire, copie au quart, couleur.
+#[derive(Clone, Copy, Default)]
+pub struct MeasureTimes {
+    pub levels: f64,
+    /// Zone non noire.
+    pub active: f64,
+    /// Copie au quart.
+    pub quarter: f64,
+    /// Gamut, bandeau et écran (conversion en RVB comprise).
+    pub colour: f64,
+}
+
+/// Mesures image par image, à partir des images décodées une seule fois.
+pub struct Measurer {
+    mf: MeasureFormat,
+    screens: bool,
+    frames: Vec<FrameStats>,
+    /// Copie au quart en YUV 4:4:4 16 bits (octets petit-boutistes, trois plans à la suite).
+    quarter: Vec<u8>,
+    /// Poids de la copie au quart.
+    weights: QuarterWeights,
+    /// La même en RVB (`to_rgb`).
+    rgb: Vec<Px>,
+    prev_y: Vec<u8>,
+    w4: usize,
+    h4: usize,
+    /// Temps de calcul, en secondes.
+    pub work: MeasureTimes,
+    /// Profondeur de l'image décodée, si elle diffère de celle annoncée par ffprobe (qui sert à
+    /// ramener les mesures en valeurs 8 bits dans `detect`).
+    depth_mismatch: Option<u32>,
+}
+
+impl Measurer {
+    pub fn new(v: &VideoStream, screens: bool) -> Measurer {
+        let (w4, h4) = (((v.width / 4).max(2) & !1) as usize, ((v.height / 4).max(2) & !1) as usize);
+        Measurer { mf: measure_format(v), screens, frames: Vec::new(), quarter: Vec::new(), weights: QuarterWeights::default(), rgb: Vec::new(), prev_y: Vec::new(), w4, h4, work: MeasureTimes::default(), depth_mismatch: None }
+    }
+
+    pub fn push(&mut self, pic: &crate::frames::Picture) {
+        let p = &pic.planar;
+        if p.depth != self.mf.depth {
+            self.depth_mismatch = Some(p.depth);
         }
-        match out.read_exact(&mut buf) {
-            Ok(()) => {
-                gam.push(gamut(&buf, n, mf.full_range, mf.kr, mf.kb));
-                if screens {
+        // Deux calculs indépendants en même temps : les niveaux, et le reste (zone active, copie
+        // au quart, gamut, bandeaux et écrans).
+        let (w4, h4, screens) = (self.w4, self.h4, self.screens);
+        let (mf, quarter, weights, rgb, prev_y) = (&self.mf, &mut self.quarter, &mut self.weights, &mut self.rgb, &mut self.prev_y);
+        let ((l, t_levels), (crop, g, warnings, t_rest)) = rayon::join(
+            || {
+                let t = std::time::Instant::now();
+                (frame_levels(pic.yuv, p), t.elapsed().as_secs_f64())
+            },
+            || {
+                let t0 = std::time::Instant::now();
+                let crop = active_area(pic.yuv, p, active_min_val(p.depth));
+                let t1 = std::time::Instant::now();
+                quarter_444(pic.yuv, p, w4, h4, quarter, weights);
+                let t2 = std::time::Instant::now();
+                let n = w4 * h4;
+                let buf = &quarter[..];
+                let img = Rgb444 { buf, n, full_range: mf.full_range, kr: mf.kr, kb: mf.kb };
+                // La conversion en RVB n'est gardée que pour les avertissements, qui la relisent.
+                let g = if screens {
+                    to_rgb(&img, rgb);
+                    gamut(n, |i| (rgb[i].r, rgb[i].g, rgb[i].b))
+                } else {
+                    gamut(n, |i| img.rgb(i))
+                };
+                let warnings = screens.then(|| {
                     let y = &buf[..n * 2];
                     let still = prev_y.len() == y.len() && {
                         let d: u64 = y.chunks_exact(2).zip(prev_y.chunks_exact(2)).map(|(a, b)| (u16::from_le_bytes([a[0], a[1]]) as i64 - u16::from_le_bytes([b[0], b[1]]) as i64).unsigned_abs()).sum();
@@ -301,117 +418,449 @@ pub fn measure(tools: &Tools, path: &Path, container: &str, v: &VideoStream, win
                     };
                     prev_y.clear();
                     prev_y.extend_from_slice(y);
-                    warn.push((banner(&buf, w4, h4, mf.full_range, mf.kr, mf.kb), screen(&buf, n, mf.full_range, mf.kr, mf.kb), still));
-                }
-                if v.frame_rate > 0.0 {
-                    meter.at(gam.len() as f64 / v.frame_rate);
-                }
+                    (banner(rgb, w4, h4), screen(rgb), still)
+                });
+                let t3 = std::time::Instant::now();
+                (crop, g, warnings, [(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t3 - t2).as_secs_f64()])
+            },
+        );
+        self.work.levels += t_levels;
+        self.work.active += t_rest[0];
+        self.work.quarter += t_rest[1];
+        self.work.colour += t_rest[2];
+        let mut f = FrameStats {
+            ymin: l.ymin,
+            ylow: l.ylow,
+            yavg: l.yavg,
+            yhigh: l.yhigh,
+            ymax: l.ymax,
+            satavg: l.satavg,
+            sathigh: l.sathigh,
+            satmax: l.satmax,
+            brng: l.brng,
+            vrep: l.vrep,
+            crop,
+            field: 'u',
+            gamut_over: g.0,
+            gamut_under: g.1,
+            ..Default::default()
+        };
+        if let Some(w) = warnings {
+            (f.banner, f.screen, f.still) = w;
+        }
+        self.frames.push(f);
+    }
+
+    /// Mesures de toutes les images, avec l'entrelacement lu par `fields` s'il a été mesuré.
+    pub fn finish(mut self, fields: Option<Vec<char>>) -> anyhow::Result<Vec<FrameStats>> {
+        if let Some(d) = self.depth_mismatch {
+            anyhow::bail!("picture decoded in {d} bits, {} bits announced: levels would be misread", self.mf.depth);
+        }
+        for (f, c) in self.frames.iter_mut().zip(fields.unwrap_or_default()) {
+            f.field = c;
+        }
+        Ok(self.frames)
+    }
+}
+
+/// Première et dernière colonne (x1, x2) et ligne (y1, y2) dont la luminance moyenne dépasse
+/// `lim` ; None si l'image est entièrement noire. Sommes entières exactes, en bandes de lignes.
+fn active_area(yuv: &[u8], p: &Planar, lim: i64) -> Option<(i64, i64, i64, i64)> {
+    let (w, h) = (p.w, p.h);
+    let band = |y0: usize, y1: usize| {
+        let (mut rows, mut cols) = (Vec::with_capacity(y1 - y0), vec![0u64; w]);
+        let mut line = vec![0u32; w];
+        for y in y0..y1 {
+            read_row(yuv, p, y * w, &mut line);
+            let mut sum = 0u64;
+            for (c, &v) in cols.iter_mut().zip(&line) {
+                *c += v as u64;
+                sum += v as u64;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => {
-                failure = Some(e);
-                break;
-            }
+            rows.push(sum);
+        }
+        (rows, cols)
+    };
+    use rayon::prelude::*;
+    let (threads, per) = crate::frames::bands(w * h, crate::frames::PARALLEL_MIN, h);
+    let parts: Vec<(Vec<u64>, Vec<u64>)> = (0..threads).into_par_iter().map(|k| band((k * per).min(h), ((k + 1) * per).min(h))).collect();
+    let mut rows = Vec::with_capacity(h);
+    let mut cols = vec![0u64; w];
+    for (r, c) in parts {
+        rows.extend(r);
+        for (a, b) in cols.iter_mut().zip(c) {
+            *a += b;
         }
     }
-    if ctl.cancelled() || failure.is_some() {
-        let _ = child.kill();
+    let lim = lim.max(0) as u64;
+    let span = |v: &[u64], n: u64| {
+        let first = v.iter().position(|&s| s > lim * n)?;
+        let last = v.iter().rposition(|&s| s > lim * n)?;
+        Some((first as i64, last as i64))
+    };
+    let (x1, x2) = span(&cols, h as u64)?;
+    let (y1, y2) = span(&rows, w as u64)?;
+    Some((x1, x2, y1, y2))
+}
+
+/// Échantillons `start..start + out.len()` de l'image (octets, ou 16 bits petit-boutistes).
+fn read_row(yuv: &[u8], p: &Planar, start: usize, out: &mut [u32]) {
+    let n = out.len();
+    if p.depth > 8 {
+        for (o, b) in out.iter_mut().zip(yuv[2 * start..2 * (start + n)].chunks_exact(2)) {
+            *o = u16::from_le_bytes([b[0], b[1]]) as u32;
+        }
+    } else {
+        for (o, &b) in out.iter_mut().zip(&yuv[start..start + n]) {
+            *o = b as u32;
+        }
+    }
+}
+
+/// Copie au quart en YUV 4:4:4 16 bits : moyenne de surface de chaque plan (la chroma
+/// sous-échantillonnée est moyennée sur la même surface d'image), valeur × 2^(16 - bits) comme
+/// la conversion de swscale vers 16 bits.
+/// Poids de la copie au quart pour chaque plan (colonnes, lignes), calculés une fois par taille
+/// de plans (`area_weights`).
+#[derive(Default)]
+struct QuarterWeights {
+    size: (usize, usize, usize, usize),
+    /// Par plan : poids des colonnes, poids des lignes.
+    planes: Vec<(Weights, Weights)>,
+}
+
+/// Poids d'une réduction par moyenne de surface, sur un axe (`frames::area_weights`).
+type Weights = Vec<Vec<(usize, f64)>>;
+
+fn quarter_444(yuv: &[u8], p: &Planar, w4: usize, h4: usize, out: &mut Vec<u8>, weights: &mut QuarterWeights) {
+    out.resize(w4 * h4 * 3 * 2, 0);
+    let scale = (1u32 << (16 - p.depth.min(16))) as f64;
+    let (cw, ch) = (p.cw(), p.ch());
+    let planes = [(0usize, p.w, p.h), (p.w * p.h, cw, ch), (p.w * p.h + cw * ch, cw, ch)];
+    // Clé : tailles des plans (la taille de sortie est fixe pour un même `Measurer`).
+    if weights.size != (p.w, p.h, cw, ch) || weights.planes.is_empty() {
+        weights.size = (p.w, p.h, cw, ch);
+        weights.planes = planes.iter().map(|&(_, pw, ph)| (crate::frames::area_weights(pw, w4), crate::frames::area_weights(ph, h4))).collect();
+    }
+    for (k, &(off, pw, ph)) in planes.iter().enumerate() {
+        let (xs, ys) = (&weights.planes[k].0, &weights.planes[k].1);
+        let dst = &mut out[k * w4 * h4 * 2..(k + 1) * w4 * h4 * 2];
+        let rows = |o0: usize, band: &mut [u8]| {
+            let mut line = vec![0u32; pw];
+            let mut acc = vec![0f64; w4];
+            for (r, orow) in band.chunks_mut(w4 * 2).enumerate() {
+                acc.iter_mut().for_each(|a| *a = 0.0);
+                for &(sy, fy) in &ys[o0 + r] {
+                    read_row(yuv, p, off + sy * pw, &mut line);
+                    for (a, wx) in acc.iter_mut().zip(xs) {
+                        let s: f64 = wx.iter().map(|&(sx, fx)| line[sx] as f64 * fx).sum();
+                        *a += s * fy;
+                    }
+                }
+                for (o, &a) in orow.chunks_exact_mut(2).zip(&acc) {
+                    o.copy_from_slice(&((a * scale).round().clamp(0.0, 65535.0) as u16).to_le_bytes());
+                }
+            }
+        };
+        use rayon::prelude::*;
+        let (_, per) = crate::frames::bands(pw * ph, crate::frames::PARALLEL_MIN / 2, h4);
+        dst.par_chunks_mut(per * w4 * 2).enumerate().for_each(|(b, band)| rows(b * per, band));
+    }
+}
+
+/// Entrelacement image par image par le filtre `idet` de FFmpeg (lecture à part).
+pub fn fields(tools: &Tools, path: &Path, container: &str, v: &VideoStream, window: Option<&crate::tools::Window>, ctl: &Control, meter: &crate::control::Meter) -> anyhow::Result<Vec<char>> {
+    let tmp = crate::tools::TempDir::new("idet")?;
+    let mut child = crate::tools::command(&tools.ffmpeg)
+        .current_dir(&tmp.0)
+        .args(crate::tools::input_opts(container, window))
+        .arg("-i")
+        .arg(crate::tools::absolute(path))
+        .args(["-map", &format!("0:{}", v.index), "-an", "-sn", "-dn"])
+        .args(["-vf", &format!("{}idet,metadata=mode=print:file=stats.txt", measure_format(v).convert)])
+        .args(tools.passthrough)
+        // Avancement : `-progress` écrit le numéro d'image atteint sur la sortie standard.
+        .args(["-progress", "pipe:1", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let err_thread = crate::tools::collect_stderr(child.stderr.take().unwrap(), 20);
+    for line in crate::tools::lines(child.stdout.take().unwrap()) {
+        if ctl.stop_point() {
+            let _ = child.kill();
+            break;
+        }
+        if let (Some(n), true) = (line.strip_prefix("frame=").and_then(|n| n.trim().parse::<f64>().ok()), v.frame_rate > 0.0) {
+            meter.at(n / v.frame_rate);
+        }
     }
     let status = child.wait()?;
     let errors = err_thread.join().unwrap_or_default();
-    if let Some(e) = failure {
-        return Err(e.into());
-    }
     if ctl.cancelled() {
         return Ok(Vec::new());
     }
-    let mut frames = match std::fs::File::open(tmp.0.join("stats.txt")) {
-        Ok(f) => parse(std::io::BufReader::new(f).lines().map_while(Result::ok)),
-        Err(_) => Vec::new(),
-    };
-    if !status.success() || frames.is_empty() {
+    let f = std::fs::File::open(tmp.0.join("stats.txt"));
+    if !status.success() || f.is_err() {
         anyhow::bail!("{}", errors.first().cloned().unwrap_or_else(|| format!("ffmpeg exited with code {:?}", status.code())));
     }
-    for (f, g) in frames.iter_mut().zip(gam) {
-        f.gamut_over = g.0;
-        f.gamut_under = g.1;
-    }
-    for (f, w) in frames.iter_mut().zip(warn) {
-        (f.banner, f.screen, f.still) = w;
-    }
-    let read_bbox = |name: &str, lo: &str, hi: &str| match std::fs::File::open(tmp.0.join(name)) {
-        Ok(f) => parse_bbox(std::io::BufReader::new(f).lines().map_while(Result::ok), lo, hi),
-        Err(_) => Vec::new(),
-    };
-    let rows = read_bbox("rows.txt", "lavfi.bbox.y1", "lavfi.bbox.y2");
-    let cols = read_bbox("cols.txt", "lavfi.bbox.x1", "lavfi.bbox.x2");
-    for (i, f) in frames.iter_mut().enumerate() {
-        if let (Some(Some((y1, y2))), Some(Some((x1, x2)))) = (rows.get(i), cols.get(i)) {
-            f.crop = Some((*x1, *x2, *y1, *y2));
-        }
-    }
-    Ok(frames)
+    Ok(parse(crate::tools::lines(f?)).into_iter().map(|f| f.field).collect())
 }
 
-/// Valeur de `bbox` équivalente au seuil `ACTIVE_LIMIT` : `bbox` garde les valeurs strictement
-/// supérieures, une moyenne au-dessus de 23,97 (8 bits) est donc une moyenne d'au moins 24.
+/// Disposition d'une image YUV planaire : sous-échantillonnage de la chroma (décalages) et bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Planar {
+    pub w: usize,
+    pub h: usize,
+    pub hsub: u32,
+    pub vsub: u32,
+    pub depth: u32,
+}
+
+impl Planar {
+    /// D'après le nom du format FFmpeg (`yuv422p10le`…). None si ce n'est pas un format YUV
+    /// planaire connu.
+    pub fn of(fmt: &str, w: usize, h: usize) -> Option<Planar> {
+        let rest = fmt.strip_prefix("yuvj").or_else(|| fmt.strip_prefix("yuv"))?;
+        let (sub, depth) = rest.split_once('p')?;
+        let (hsub, vsub) = match sub {
+            "444" => (0, 0),
+            "422" => (1, 0),
+            "420" => (1, 1),
+            "411" => (2, 0),
+            "440" => (0, 1),
+            _ => return None,
+        };
+        let depth = match depth {
+            "" => 8,
+            d => d.strip_suffix("le")?.parse().ok()?,
+        };
+        Some(Planar { w, h, hsub, vsub, depth })
+    }
+
+    pub fn cw(&self) -> usize {
+        (self.w + (1 << self.hsub) - 1) >> self.hsub
+    }
+
+    pub fn ch(&self) -> usize {
+        (self.h + (1 << self.vsub) - 1) >> self.vsub
+    }
+
+    fn bytes(&self) -> usize {
+        if self.depth > 8 { 2 } else { 1 }
+    }
+
+    /// Taille d'une image en octets (trois plans à la suite, sans bourrage).
+    pub fn frame_size(&self) -> usize {
+        (self.w * self.h + 2 * self.cw() * self.ch()) * self.bytes()
+    }
+}
+
+/// Mesures de niveau d'une image, valeurs et arrondis de `signalstats` (YAVG, SATAVG, BRNG et
+/// VREP écrits par FFmpeg avec `%g`, donc 6 chiffres significatifs).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Levels {
+    pub ymin: f64,
+    pub ylow: f64,
+    pub yavg: f64,
+    pub yhigh: f64,
+    pub ymax: f64,
+    pub satavg: f64,
+    pub sathigh: f64,
+    pub satmax: f64,
+    pub brng: f64,
+    pub vrep: f64,
+}
+
+/// Valeur telle que l'écrit `printf("%g")` : 6 chiffres significatifs.
+fn g6(x: f64) -> f64 {
+    format!("{x:.5e}").parse().unwrap_or(x)
+}
+
+/// Sommes d'une bande de lignes (luminance ou chroma) : tout est entier, les bandes s'ajoutent
+/// dans n'importe quel ordre.
+struct Part {
+    hy: Vec<u32>,
+    hsat: Vec<u32>,
+    brng: u64,
+    vrep: u64,
+}
+
+/// Mesures de niveau d'une image YUV planaire (`buf` : plans Y, U, V à la suite, échantillons de
+/// 16 bits petit-boutistes au-delà de 8 bits), comme `signalstats` de FFmpeg 8.1 : histogrammes de
+/// Y et de la saturation (distance de la chroma au neutre, `hypotf` tronqué), 10 % et 90 %, pixels
+/// hors 16-235 / 16-240 (mis à l'échelle des bits), lignes presque identiques à celle située
+/// 4 lignes plus haut (écart moyen < 1).
+pub fn frame_levels(buf: &[u8], p: &Planar) -> Levels {
+    if p.depth > 8 {
+        levels_of(Le16(buf), p)
+    } else {
+        levels_of(Bytes(buf), p)
+    }
+}
+
+/// Lecture des échantillons d'un plan, sans copie : octets, ou mots de 16 bits petit-boutistes.
+trait Samples: Copy + Send + Sync {
+    /// Échantillons `start..start + out.len()`.
+    fn read(self, start: usize, out: &mut [u32]);
+    fn split(self, at: usize) -> (Self, Self);
+}
+
+#[derive(Clone, Copy)]
+struct Bytes<'a>(&'a [u8]);
+
+#[derive(Clone, Copy)]
+struct Le16<'a>(&'a [u8]);
+
+impl Samples for Bytes<'_> {
+    fn read(self, start: usize, out: &mut [u32]) {
+        let n = out.len();
+        for (o, &b) in out.iter_mut().zip(&self.0[start..start + n]) {
+            *o = b as u32;
+        }
+    }
+    fn split(self, at: usize) -> (Self, Self) {
+        let (a, b) = self.0.split_at(at);
+        (Bytes(a), Bytes(b))
+    }
+}
+
+impl Samples for Le16<'_> {
+    fn read(self, start: usize, out: &mut [u32]) {
+        let n = out.len();
+        for (o, b) in out.iter_mut().zip(self.0[2 * start..2 * (start + n)].chunks_exact(2)) {
+            *o = u16::from_le_bytes([b[0], b[1]]) as u32;
+        }
+    }
+    fn split(self, at: usize) -> (Self, Self) {
+        let (a, b) = self.0.split_at(2 * at);
+        (Le16(a), Le16(b))
+    }
+}
+
+fn levels_of<S: Samples>(buf: S, p: &Planar) -> Levels {
+    let (w, h, cw, ch) = (p.w, p.h, p.cw(), p.ch());
+    let size = 1usize << p.depth;
+    let (yp, rest) = buf.split(w * h);
+    let (up, vp) = rest.split(cw * ch);
+    let mult = 1u32 << (p.depth.max(8) - 8);
+    let mid = if p.depth > 8 { 1i32 << (p.depth - 1) } else { 128 };
+    let bad_c = |c: u32| c < 16 * mult || c > 240 * mult;
+    // Saturation : `hypotf` tronqué. Pour des écarts entiers dont la somme des carrés tient
+    // exactement dans un f32 (jusqu'à 12 bits), c'est la racine carrée correctement arrondie de
+    // cette somme, bien plus rapide.
+    let sat = |u: u32, v: u32| -> usize {
+        let (du, dv) = (u as i64 - mid as i64, v as i64 - mid as i64);
+        let n = du * du + dv * dv;
+        if n < 1 << 24 { (n as f32).sqrt() as usize } else { (du as f32).hypot(dv as f32) as usize }
+    };
+    // Luminance, hors plage et lignes répétées sur les lignes [y0, y1) ; saturation sur les
+    // lignes de chroma [c0, c1).
+    let part = |y0: usize, y1: usize, c0: usize, c1: usize| {
+        let mut r = Part { hy: vec![0; size], hsat: vec![0; size], brng: 0, vrep: 0 };
+        // Lignes lues une fois en u32 : boucles simples sur des tranches.
+        let (mut cu, mut cv, mut cbad) = (vec![0u32; cw], vec![0u32; cw], vec![false; cw]);
+        let (mut line, mut above) = (vec![0u32; w], vec![0u32; w]);
+        let mut crow = usize::MAX;
+        for y in y0..y1 {
+            let yc = y >> p.vsub;
+            if yc != crow {
+                crow = yc;
+                up.read(yc * cw, &mut cu);
+                vp.read(yc * cw, &mut cv);
+                for ((b, &u), &v) in cbad.iter_mut().zip(&cu).zip(&cv) {
+                    *b = bad_c(u) || bad_c(v);
+                }
+            }
+            yp.read(y * w, &mut line);
+            for (x, &l) in line.iter().enumerate() {
+                r.hy[l as usize] += 1;
+                r.brng += (l < 16 * mult || l > 235 * mult || cbad[x >> p.hsub]) as u64;
+            }
+            if y >= 4 {
+                yp.read((y - 4) * w, &mut above);
+                let totdiff: u64 = line.iter().zip(&above).map(|(&a, &b)| (a as i64 - b as i64).unsigned_abs()).sum();
+                r.vrep += (totdiff < w as u64) as u64;
+            }
+        }
+        for c in c0..c1 {
+            up.read(c * cw, &mut cu);
+            vp.read(c * cw, &mut cv);
+            for (&u, &v) in cu.iter().zip(&cv) {
+                r.hsat[sat(u, v).min(size - 1)] += 1;
+            }
+        }
+        r
+    };
+    // Bandes de luminance et de chroma alignées : autant de bandes des deux côtés.
+    let (threads, _) = crate::frames::bands(w * h, crate::frames::PARALLEL_MIN, h.min(ch));
+    let parts: Vec<Part> = if threads <= 1 {
+        vec![part(0, h, 0, ch)]
+    } else {
+        use rayon::prelude::*;
+        let (py, pc) = (h.div_ceil(threads), ch.div_ceil(threads));
+        (0..threads).into_par_iter().map(|k| part((k * py).min(h), ((k + 1) * py).min(h), (k * pc).min(ch), ((k + 1) * pc).min(ch))).collect()
+    };
+    let (mut hy, mut hsat, mut brng, mut vrep) = (vec![0u64; size], vec![0u64; size], 0u64, 0u64);
+    for pt in parts {
+        for i in 0..size {
+            hy[i] += pt.hy[i] as u64;
+            hsat[i] += pt.hsat[i] as u64;
+        }
+        brng += pt.brng;
+        vrep += pt.vrep;
+    }
+    let (fs, cfs) = ((w * h) as u64, (cw * ch) as u64);
+    // lrint(fs * 10 / 100.) : arrondi au pair le plus proche.
+    let pct = |n: u64, k: u64| ((n * k) as f64 / 100.0).round_ties_even() as u64;
+    // Minimum, 10 %, total, 90 %, maximum d'un histogramme.
+    let stats = |hist: &[u64], n: u64| {
+        let (lowp, highp) = (pct(n, 10), pct(n, 90));
+        let (mut min, mut max, mut low, mut high) = (-1i64, -1i64, -1i64, -1i64);
+        let (mut tot, mut acc) = (0u64, 0u64);
+        for (v, &c) in hist.iter().enumerate() {
+            if min < 0 && c > 0 {
+                min = v as i64;
+            }
+            if c > 0 {
+                max = v as i64;
+            }
+            tot += c * v as u64;
+            acc += c;
+            if low < 0 && acc >= lowp {
+                low = v as i64;
+            }
+            if high < 0 && acc >= highp {
+                high = v as i64;
+            }
+        }
+        (min as f64, low as f64, tot, high as f64, max as f64)
+    };
+    let (ymin, ylow, toty, yhigh, ymax) = stats(&hy, fs);
+    let (_, _, totsat, sathigh, satmax) = stats(&hsat, cfs);
+    Levels {
+        ymin,
+        ylow,
+        yavg: g6(toty as f64 / fs as f64),
+        yhigh,
+        ymax,
+        satavg: g6(totsat as f64 / cfs as f64),
+        sathigh,
+        satmax,
+        brng: g6(brng as f64 / fs as f64),
+        vrep: g6((vrep * w as u64) as f64 / fs as f64),
+    }
+}
+
+/// Seuil entier de la zone non noire : une ligne ou une colonne compte si sa luminance moyenne
+/// est strictement supérieure (au-dessus de 23,97 en 8 bits, donc au moins 24 en moyenne).
 fn active_min_val(depth: u32) -> i64 {
     (ACTIVE_LIMIT * ((1u64 << depth) - 1) as f64).floor() as i64
 }
 
-/// Réduit l'image à une colonne (`horizontal`) ou une ligne de moyennes, par étapes d'au plus
-/// 8 pour 1 : en une seule étape, la moyenne `area` de swscale est fausse au-delà d'environ
-/// 200 pour 1 (Y=28 donne 14 en 1080p ; vérifié avec FFmpeg 8.1).
-fn area_steps(mut n: usize, horizontal: bool) -> String {
-    let mut steps = Vec::new();
-    while n > 1 {
-        n = n.div_ceil(8);
-        steps.push(if horizontal { format!("scale={n}:ih:flags=area") } else { format!("scale=iw:{n}:flags=area") });
-    }
-    if steps.is_empty() {
-        steps.push("null".into());
-    }
-    steps.join(",")
-}
-
-/// Lit la sortie de `bbox` (après réduction à une colonne ou une ligne de moyennes), rangée par
-/// numéro d'image : `bbox` n'écrit rien pour une image entièrement noire (pas même sa ligne
-/// `frame:`), ces images restent à `None`.
-fn parse_bbox(lines: impl Iterator<Item = String>, lo: &str, hi: &str) -> Vec<Option<(i64, i64)>> {
-    let mut out: Vec<Option<(i64, i64)>> = Vec::new();
-    let mut cur = (None::<i64>, None::<i64>);
-    let mut open: Option<usize> = None;
-    let store = |out: &mut Vec<Option<(i64, i64)>>, n: usize, v: Option<(i64, i64)>| {
-        if out.len() <= n {
-            out.resize(n + 1, None);
-        }
-        out[n] = v;
-    };
-    for line in lines {
-        if let Some(rest) = line.strip_prefix("frame:") {
-            if let Some(n) = open {
-                store(&mut out, n, cur.0.zip(cur.1));
-            }
-            open = rest.split_whitespace().next().and_then(|x| x.parse().ok());
-            cur = (None, None);
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == lo {
-                cur.0 = v.trim().parse().ok();
-            } else if k.trim() == hi {
-                cur.1 = v.trim().parse().ok();
-            }
-        }
-    }
-    if let Some(n) = open {
-        store(&mut out, n, cur.0.zip(cur.1));
-    }
-    out
-}
-
-/// Lit la sortie du filtre `metadata` ligne par ligne (le fichier n'est jamais chargé en entier).
-fn parse(lines: impl Iterator<Item = String>) -> Vec<FrameStats> {
+/// Lit la sortie du filtre `metadata` ligne par ligne (le fichier n'est jamais chargé en entier) :
+/// entrelacement de `idet`, et valeurs de `signalstats` (référence des tests d'équivalence).
+pub fn parse(lines: impl Iterator<Item = String>) -> Vec<FrameStats> {
     let mut frames: Vec<FrameStats> = Vec::new();
     let mut cur: Option<FrameStats> = None;
     let close = |cur: &mut Option<FrameStats>, frames: &mut Vec<FrameStats>| {
@@ -439,7 +888,6 @@ fn parse(lines: impl Iterator<Item = String>) -> Vec<FrameStats> {
             "lavfi.signalstats.SATMAX" => f.satmax = num(),
             "lavfi.signalstats.BRNG" => f.brng = num(),
             "lavfi.signalstats.VREP" => f.vrep = num(),
-            "lavfi.signalstats.TOUT" => f.tout = num(),
             "lavfi.idet.single.current_frame" => {
                 f.field = match v {
                     "tff" => 't',
@@ -479,8 +927,8 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
     let mut ev = Vec::new();
     let mf = measure_format(v);
     let sf = (1u32 << (mf.depth - 8)) as f64;
-    let full = mf.full_range;
-    let (black, white) = if full { (0.0, 255.0) } else { (16.0, 235.0) };
+    let bw = BlackWhite::of(v);
+    let black = bw.black;
     let min_frames = |id: &str| ((p.v(id) * ctx.rate).round() as i64).max(1);
     let (brng_ratio, gamut_ratio, sat_max) = (p.v("legal.ratio") / 100.0, p.v("gamut.ratio") / 100.0, p.v("saturation.max"));
     let vrep_ratio = p.v("vrep.ratio") / 100.0;
@@ -563,17 +1011,17 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
             min_frames("levels.min_s"),
             &|s| {
                 let (_, ylow, yavg, _, _) = y(s);
-                ylow <= black + 1.0 && yavg > black + 20.0
+                bw.at_black(ylow) && yavg > black + 20.0
             },
-            "Crushed blacks",
+            CRUSHED_BLACKS,
             &|r| format!("10 % of the picture at black level, over {} frames", r.len()),
         );
         emit(
             "levels",
             Severity::Warning,
             min_frames("levels.min_s"),
-            &|s| y(s).3 >= white - 1.0,
-            "Clipped highlights",
+            &|s| bw.at_white(y(s).3),
+            CLIPPED_HIGHLIGHTS,
             &|r| format!("10 % of the picture at peak white, over {} frames", r.len()),
         );
     }
@@ -665,7 +1113,7 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
                     "Interlaced picture in a file flagged as progressive",
                     format!("{}% of frames show combing ({})", inter * 100 / known, if detected == "tt" { "top field first" } else { "bottom field first" }),
                 ));
-            } else if displayed_first(tagged).is_some_and(|d| Some(d) != detected.chars().next()) {
+            } else if displayed_first(tagged).is_some_and(|d| !detected.starts_with(d)) {
                 ev.push(ctx.whole(
                     "interlace",
                     Severity::Error,
@@ -734,6 +1182,38 @@ pub fn detect(stats: &[FrameStats], v: &VideoStream, p: &Profile, ctx: &TcCtx) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frames::tests::with_bands;
+
+    /// Image 10 bits 4:2:2 de valeurs variées, hors plage comprise, avec des lignes répétées.
+    fn image_10bits(w: usize, h: usize) -> (Planar, Vec<u8>) {
+        let p = Planar::of("yuv422p10le", w, h).unwrap();
+        let n = p.frame_size() / 2;
+        let buf = (0..n)
+            .flat_map(|i| {
+                let row = (i / w).min(h);
+                // Lignes 100 à 109 identiques : lignes répétées pour VREP.
+                let i = if (100..110).contains(&row) { 100 * w + i % w } else { i };
+                ((((i * 7919) ^ (i >> 3)) % 1024) as u16).to_le_bytes()
+            })
+            .collect();
+        (p, buf)
+    }
+
+    /// Chaque calcul découpé en bandes donne exactement le résultat d'une seule bande, quel que
+    /// soit le nombre de bandes (et de cœurs).
+    #[test]
+    fn bandes_identiques_a_une_seule() {
+        let (p, buf) = image_10bits(1000, 600);
+        let one = with_bands(1, || (frame_levels(&buf, &p), active_area(&buf, &p, 50)));
+        let mut q1 = Vec::new();
+        with_bands(1, || quarter_444(&buf, &p, 250, 150, &mut q1, &mut QuarterWeights::default()));
+        for n in [2, 3, 7, 16] {
+            assert_eq!(with_bands(n, || (frame_levels(&buf, &p), active_area(&buf, &p, 50))), one, "{n} bandes");
+            let mut q = Vec::new();
+            with_bands(n, || quarter_444(&buf, &p, 250, 150, &mut q, &mut QuarterWeights::default()));
+            assert!(q == q1, "copie au quart, {n} bandes");
+        }
+    }
 
     #[test]
     fn lecture_metadata() {
@@ -745,18 +1225,50 @@ mod tests {
         assert_eq!(f[1].ymin, 4.0);
     }
 
+    /// Zone non noire : sommes exactes par ligne et par colonne, seuil strict.
     #[test]
-    fn zone_non_noire_lue_image_par_image() {
-        // Comme FFmpeg l'écrit : les images 1 et 2 (noires) n'ont aucune entrée.
-        let txt = "frame:0    pts:0\nlavfi.bbox.x1=0\nlavfi.bbox.x2=0\nlavfi.bbox.y1=140\nlavfi.bbox.y2=939\nframe:3    pts:3\nlavfi.bbox.y1=0\nlavfi.bbox.y2=1079\n";
-        let r = parse_bbox(txt.lines().map(String::from), "lavfi.bbox.y1", "lavfi.bbox.y2");
-        assert_eq!(r, vec![Some((140, 939)), None, None, Some((0, 1079))]);
+    fn zone_non_noire_exacte() {
+        let p = Planar::of("yuv420p", 64, 40).unwrap();
+        let mut buf = vec![128u8; p.frame_size()];
+        // Bandes noires de 4 lignes en haut, 6 en bas, 3 colonnes à gauche.
+        for y in 0..40 {
+            for x in 0..64 {
+                if !(4..34).contains(&y) || x < 3 {
+                    buf[y * 64 + x] = 16;
+                }
+            }
+        }
+        assert_eq!(active_area(&buf, &p, 23), Some((3, 63, 4, 33)));
+        // Une ligne de moyenne exactement 23 ne compte pas, 23,1 compte.
+        for x in 0..64 {
+            buf[2 * 64 + x] = 23;
+        }
+        assert_eq!(active_area(&buf, &p, 23), Some((3, 63, 4, 33)));
+        buf[2 * 64 + 10] = 30;
+        assert_eq!(active_area(&buf, &p, 23).map(|c| c.2), Some(2));
+        let black = vec![0u8; p.frame_size()];
+        assert_eq!(active_area(&black, &p, 23), None);
     }
 
+    /// Copie au quart : moyennes de surface, chroma 4:2:2 ramenée à la même surface, valeurs sur
+    /// 16 bits comme swscale (10 bits × 64).
     #[test]
-    fn reduction_par_etapes() {
-        assert_eq!(area_steps(1920, true), "scale=240:ih:flags=area,scale=30:ih:flags=area,scale=4:ih:flags=area,scale=1:ih:flags=area");
-        assert_eq!(area_steps(1, false), "null");
+    fn copie_au_quart() {
+        let p = Planar::of("yuv422p10le", 16, 8).unwrap();
+        let mut px: Vec<u16> = Vec::new();
+        for y in 0..8 {
+            for x in 0..16 {
+                px.push(if x < 4 && y < 4 { 400 } else { 64 + (x as u16 % 4) });
+            }
+        }
+        px.extend(std::iter::repeat_n(512u16, 8 * 8 * 2));
+        let buf: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut q = Vec::new();
+        quarter_444(&buf, &p, 4, 2, &mut q, &mut QuarterWeights::default());
+        let at = |plane: usize, i: usize| u16::from_le_bytes([q[(plane * 8 + i) * 2], q[(plane * 8 + i) * 2 + 1]]);
+        assert_eq!(at(0, 0), 400 * 64);
+        assert_eq!(at(0, 1), ((64.0 + 1.5) * 64.0f64).round() as u16);
+        assert_eq!(at(1, 5), 512 * 64);
     }
 
     #[test]
@@ -776,8 +1288,54 @@ mod tests {
             }
             b
         };
-        assert_eq!(gamut(&px(235.0, 128.0, 128.0), 1, false, 0.2126, 0.0722), (0.0, 0.0));
+        let g = |b: &[u8]| {
+            let p = rgbs(b, 1);
+            gamut(1, |i| (p[i].r, p[i].g, p[i].b))
+        };
+        assert_eq!(g(&px(235.0, 128.0, 128.0)), (0.0, 0.0));
         // Cr très fort avec luma haute : rouge au-delà de 105 %.
-        assert!(gamut(&px(200.0, 128.0, 250.0), 1, false, 0.2126, 0.0722).0 > 0.0);
+        assert!(g(&px(200.0, 128.0, 250.0)).0 > 0.0);
+    }
+
+    /// Image au quart en RVB (plage vidéo, BT.709), comme la passe image.
+    fn rgbs(buf: &[u8], n: usize) -> Vec<Px> {
+        let mut v = Vec::new();
+        to_rgb(&Rgb444 { buf, n, full_range: false, kr: 0.2126, kb: 0.0722 }, &mut v);
+        v
+    }
+
+    /// Image au quart (YUV 4:4:4 16 bits, plage vidéo) : gris moyen, avec les lignes `band`
+    /// remplies d'une couleur (Y, U, V en 8 bits).
+    fn quarter(w: usize, h: usize, band: std::ops::Range<usize>, c: (f64, f64, f64)) -> Vec<u8> {
+        let v16 = |x: f64| ((x / 255.0 * 65535.0) as u16).to_le_bytes();
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        for y in 0..h {
+            for _ in 0..w {
+                let (yy, u, v) = if band.contains(&y) { c } else { (120.0, 128.0, 128.0) };
+                planes[0].extend_from_slice(&v16(yy));
+                planes[1].extend_from_slice(&v16(u));
+                planes[2].extend_from_slice(&v16(v));
+            }
+        }
+        planes.concat()
+    }
+
+    #[test]
+    fn bandeau_et_ecran_reconnus() {
+        // Bleu saturé (BT.709) : Y=50, U=220, V=110 en 8 bits.
+        let blue = (50.0, 220.0, 110.0);
+        // Image assez grande pour que les calculs se répartissent sur plusieurs tâches.
+        let (w, h) = (480, 270);
+        // Bandeau de 6 % de la hauteur centré à 50 % : reconnu, à ses lignes.
+        let b = quarter(w, h, 127..143, blue);
+        assert_eq!(banner(&rgbs(&b, w * h), w, h).map(|x| (x.0, x.1, x.2)), Some((127, 142, 270)));
+        assert!(screen(&rgbs(&b, w * h)).is_none());
+        // Bande trop haute (20 %) : pas un bandeau.
+        let b = quarter(w, h, 108..162, blue);
+        assert!(banner(&rgbs(&b, w * h), w, h).is_none());
+        // Écran entier de la même teinte : écran, pas bandeau.
+        let b = quarter(w, h, 0..h, blue);
+        assert!(banner(&rgbs(&b, w * h), w, h).is_none());
+        assert!(screen(&rgbs(&b, w * h)).is_some_and(|(frac, _)| frac > 0.99));
     }
 }

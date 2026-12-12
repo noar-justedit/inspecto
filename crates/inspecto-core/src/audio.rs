@@ -13,7 +13,7 @@ use crate::probe::AudioStream;
 use crate::profile::Profile;
 use crate::tools::Tools;
 use serde::Serialize;
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -519,7 +519,7 @@ fn phase_windows(tools: &Tools, path: &Path, container: &str, g: &Program, windo
         .spawn()?;
     let err_thread = crate::tools::collect_stderr(child.stderr.take().unwrap(), 20);
     let mut v = Vec::new();
-    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+    for line in crate::tools::lines(child.stdout.take().unwrap()) {
         if ctl.stop_point() {
             let _ = child.kill();
             break;
@@ -624,7 +624,7 @@ fn measure_program(tools: &Tools, path: &Path, container: &str, g: &Program, win
         None => anyhow::bail!("{}: loudness: {}", g.name(), lines.iter().find(|l| !l.contains("Parsed_")).cloned().unwrap_or_else(|| "no measurement".into())),
     };
     let short_term_max = std::fs::File::open(tmp.0.join("s.txt"))
-        .map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok).filter_map(|l| l.strip_prefix("lavfi.r128.S=").and_then(|x| x.trim().parse::<f64>().ok())).fold(-120.0, f64::max))
+        .map(|f| crate::tools::lines(f).filter_map(|l| l.strip_prefix("lavfi.r128.S=").and_then(|x| x.trim().parse::<f64>().ok())).fold(-120.0, f64::max))
         .unwrap_or(-120.0);
     Ok(Some(ProgramMeasure { integrated, lra: grab("LRA:").unwrap_or(0.0), short_term_max, true_peaks: peaks }))
 }

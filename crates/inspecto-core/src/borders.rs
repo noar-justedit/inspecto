@@ -64,6 +64,7 @@ impl Img {
 }
 
 /// Extrait une zone et la réduit au plus proche voisin (comme le script d'origine).
+#[allow(clippy::too_many_arguments)]
 fn crop_nearest(src: &[u8], sw: usize, x0: usize, y0: usize, w: usize, h: usize, nw: usize, nh: usize) -> Img {
     let mut px = Vec::with_capacity(nw * nh);
     for j in 0..nh {
@@ -270,14 +271,16 @@ impl BorderAnalyzer {
                     let s = sides(&h.label).iter().map(|x| x.to_lowercase()).collect::<Vec<_>>().join(" + ");
                     format!("Black border: {s}")
                 };
-                ctx.event(
+                let mut e = ctx.event(
                     "borders",
                     severity,
                     h.start,
                     end,
                     label,
                     format!("thickness px top {} bottom {} left {} right {}", h.th[0], h.th[1], h.th[2], h.th[3]),
-                )
+                );
+                e.area = Some(h.th.map(|t| t as u32));
+                e
             })
             .collect()
     }

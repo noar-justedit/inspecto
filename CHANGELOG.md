@@ -1,5 +1,155 @@
 # Changelog
 
+## 0.14.0 (2026-12-12)
+
+Added
+- The PAD France (CST-RT-040) preset comes with inspecto: it is in Presets > Load, without importing a file. It cannot be deleted. A copy imported earlier stays in the list of saved presets.
+
+Changed
+- PAD France preset: the editing software warnings (analysis banner, Media Offline screen) are now checked, like in the Master profile.
+- Rushes profile (editing software warnings off): the gamut is measured without the intermediate RGB copy of the picture.
+
+Fixed (code review of 0.13.4)
+- Report thumbnails: when the state of the FFmpeg process could not be read, it was not stopped, and saving could wait without limit.
+- The saturation thresholds of the warning banner and of the Media Offline screen are written in one place: changing one could have stopped the banner detection or caused false Media Offline alerts.
+
+Internal
+- Tests check that every computation split across processor cores gives exactly the result of one core, whatever the number of cores of the test machine.
+- The weights of the quarter-size copy are computed once per file instead of for every picture.
+- Analysis results unchanged (15 test clips, identical reports).
+
+## 0.13.4 (2026-12-12)
+
+Faster colour checks. Analysis results unchanged (15 test clips including a warning banner and a Media Offline screen, identical reports).
+
+Changed
+- Gamut, warning banner and Media Offline screen share one conversion of the picture to RGB, instead of converting it three times; the hue of each saturated pixel is computed once.
+- The analysis time of the picture pass now shows active picture, quarter copy and colour checks separately.
+
+## 0.13.3 (2026-12-12)
+
+Changed
+- Master profile: the "Editing software warnings" check (Warp Stabilizer or Morph Cut analysis banner, Media Offline screen) is now on by default. It stays off in the Rushes profile. Select the Master profile again once to load the new default.
+
+## 0.13.2 (2026-12-12)
+
+Faster picture measurements. Analysis results unchanged (13 test clips, identical reports).
+
+Changed
+- The levels and the other picture measurements (active picture, gamut, editing software warnings) are computed at the same time instead of one after the other.
+- Gamut, warning banner and editing software screen measurements use all processor cores.
+
+## 0.13.1 (2026-12-12)
+
+Fixes and code cleanup after a code review. No new feature; analysis results unchanged (13 test clips, 98 issues, identical reports).
+
+Fixed
+- Viewer: the zebra of a file could stay displayed on the picture of another file.
+- A file whose picture could not be decoded showed the failure twice in the issue list.
+- An FFmpeg or ffprobe message with characters that are not valid UTF-8 (file name or metadata in another encoding) stopped inspecto from reading the rest, which could block the analysis.
+- Pause now also holds the reading of the frame types (H.264, HEVC). It stops once its output is full, after a few minutes.
+- 16-bit sources: overflow in the saturation measurement when the chroma is at 0.
+- Report thumbnails: one that takes more than 30 seconds (unresponsive network file) is skipped instead of blocking the save.
+- If the decoded picture's bit depth differs from the one announced by the file, the level checks report it instead of measuring on the wrong scale.
+
+Changed
+- Per-picture computations run on permanent worker threads (Rayon library, MIT / Apache-2.0) instead of creating about a hundred threads for each picture on a large Mac.
+- Code cleanup: the black and white levels rule, the YUV to RGB conversion and the area average are each written once; unused code removed; picture pass extracted from the main analysis function.
+
+## 0.13.0 (2026-12-11)
+
+Crushed blacks and clipped highlights shown with a blinking zebra in the viewer.
+
+Added
+- When a "Crushed blacks" or "Clipped highlights" issue is selected, the pixels concerned are covered with red stripes that blink in the viewer, paused or playing, on the frames of the issue. Threshold of the detection: luma at most 1 level above black, or at most 1 level below peak white (8 bits).
+
+Changed
+- The viewer receives the luma of the source with each picture, so that the zebra follows the measured luma and not the displayed RGB (a saturated colour pushed to white is clipped in RGB). The displayed picture is unchanged. FFmpeg does a little more work during playback (about 13 % on a UHD H.264 file, measured on Linux).
+
+## 0.12.1 (2026-12-11)
+
+Saving a report is faster and shows its progress.
+
+Changed
+- Report thumbnails are extracted several at a time (half of the processor cores, up to 6) instead of one after the other, in the app and on the command line.
+- While a report is being saved, the status line counts the thumbnails ("Preparing thumbnails 12 / 63"), then shows "Writing report". Before, it showed the same text for several seconds and the app could look stuck.
+
+## 0.12.0 (2026-12-11)
+
+Faster analysis (one decoding of the picture, hardware ProRes decoding on Mac), time left, progress in the file list, black borders highlighted in the viewer.
+
+Added
+- Time left during the analysis, for the current file and for the whole batch, in the status line. Pauses are not counted.
+- The row of the file being analysed fills up from the left as the analysis progresses, with the percentage and the time left.
+- Black borders: the detected border area blinks in red in the viewer when the issue is selected, so that a thin border is easy to check. Each border issue now records its size in pixels (top, bottom, left, right) in the JSON report.
+
+Changed
+- The picture is decoded once instead of twice. The luminance used by the picture checks (repeats, borders, sharpness, faces) is computed by inspecto from the luma plane, with FFmpeg's rounding: identical values for untagged, BT.601 and fully BT.709-tagged sources. For a source tagged BT.709 without primaries or transfer, FFmpeg went through RGB and its luminance also depended on the colours: values now differ on saturated colours (blacks and greys are the same).
+- On Mac, ProRes 4:2:2 is decoded by the Mac's hardware decoder (VideoToolbox). FFmpeg falls back to software decoding by itself if the hardware decoder refuses the file. `INSPECTO_NO_HWACCEL=1` turns it off.
+- The I/P/B frame types of H.264, HEVC and other long-GOP codecs are read on all processor cores instead of one, and this step now moves the progress bar. On a UHD H.264 file the analysis looked stuck at the end ("Finishing the measurements").
+
+Validation
+- Analysis reports identical to 0.11.0 on 12 of 13 test clips (98 issues, frame types included). The 13th, an MPEG-2 source tagged BT.709 without primaries, has the same issues; only its sharpness values differ (see above).
+- The luminance is FFmpeg's, frame by frame, on nine formats including a fully BT.709-tagged ProRes and an interlaced source.
+- Hardware decoding could not be tested here (Linux): to be checked on a Mac.
+
+## 0.11.0 (2026-12-10)
+
+Faster analysis: one picture pass for all picture checks, two decodings of the file instead of three.
+
+Changed
+- The picture checks (repeats, borders, sharpness, faces) and the picture measurements (levels, active picture, gamut, editing software warnings) now run in a single pass. FFmpeg decodes the picture twice in parallel (the full YUV picture, and the luminance used by the picture checks) instead of three times; decoding continues while inspecto computes.
+- The active picture (black bars) and the quarter-size copy used for gamut and warning screens are computed by inspecto with exact averages, instead of FFmpeg's scaler.
+- Interlacing (FFmpeg `idet`) is read separately, only when the check is enabled and the file does not declare itself progressive.
+- The analysis time per step shows the new single picture pass.
+
+Validation
+- Analysis reports identical to 0.8.0 to 0.10.0 on 13 test clips (98 issues, active picture and gamut included). The luminance given to the picture checks is FFmpeg's, frame by frame, on ten formats including a BT.709-tagged source and an interlaced source.
+- Measured here on 2 cores (ProRes 422 HQ 1080p, 12 s): 7.4 s and 13.0 s of processor time, against 12.1 s and 19.3 s in 0.8.0.
+
+## 0.10.0 (2026-12-10)
+
+Faster measurement pass: levels are measured by inspecto on all processor cores.
+
+Changed
+- Luma levels (minimum, 10 %, average, 90 %, maximum), saturation (average, 90 %, maximum), pixels outside the broadcast range and repeated lines are no longer measured by FFmpeg's `signalstats` filter, which was the slowest part of the analysis (it also computes the hue of every pixel, which inspecto does not use). FFmpeg now only decodes the picture for them; inspecto measures it on all cores with the same definitions, frame by frame. The other measurements (active picture, gamut, interlacing, editing software warnings) stay in FFmpeg.
+- The measurement pass reads the file twice in parallel (levels, and the rest): decoding is cheap compared with the old filter.
+
+Validation
+- On seven test formats (ProRes 422 HQ 1080p, H.264 4:2:0, ProRes 4444 with alpha, RGB, 12-bit 4:2:2 of odd size, full-range JPEG, DV 4:1:1), the values are identical to those of `signalstats`, frame by frame. Analysis reports identical to 0.8.0 and 0.9.0 on 13 test clips.
+- Measured here on 2 cores (ProRes 422 HQ 1080p): about 5 ms per frame against about 25 ms for `signalstats`.
+
+## 0.9.0 (2026-12-10)
+
+Faster picture pass: the temporal and sharpness measurements use all processor cores.
+
+Changed
+- The 256-pixel reduction used by the temporal checks is computed in bands of lines on all cores; the sharpness grid one row of tiles per core, and its fine-detail measurement in bands; temporal and sharpness run at the same time. The results are identical to the bit to those of 0.8.0 (same arithmetic per line and per tile; the sums involved are exact, so their order does not matter), checked on 10 test clips.
+- The analysis time per step gives the number of cores used.
+
+Note
+- The total analysis time does not change as long as the measurement pass (levels, gamut, active picture, in FFmpeg) is the longest: on an 11-minute ProRes 422 HQ HD master, 286 s against 156 s for the picture pass in 0.8.0. That pass is the next step.
+
+## 0.8.0 (2026-12-10)
+
+Temporal detector updated to Manuel López's method v11.11, and the analysis time of each step.
+
+Changed
+- Posterization is now confirmed on the same 256-pixel grey image as every other repeat: a motion frame every N frames (3 to 2 seconds' worth) that stands out both globally and locally from the low frames, which must all look like repeats, over at least 6 complete cycles in one shot. Several low frames per cycle are supported. The old posterization detector on the 64 × 36 image is removed (source of false alerts on one of Manuel's masters); the 64 × 36 image only serves for shots and dropped-frame motion peaks.
+- Repeats are classified after detection, without adding any: "Frame rate conversion" (with the compatible source and target rates, e.g. 23.976 -> 25 fps), "Retime" (compatible speed, e.g. 80 %), "Posterization" (estimated effective rate), "Regular repeat cadence", "Possible repeat cadence" (two clear repeats one second apart in a short shot), "Irregular cadence", "Frame hold" (with duration), "Repeated frame". Labels and details are those of Manuel's script.
+- 23.976 and 29.97 fps are handled with their exact rates (24000/1001, 30000/1001) for the classification.
+- Repeats inside intentional black are no longer reported: strict black of at least one second, short black between two fades (global, or regional for a title fading over black, up to 2 seconds each side), with up to 3 near-black frames tolerated at each end. Inserted black, white or uniform frames are still reported.
+- The old grouping as "Complex temporal pattern" is removed.
+
+Added
+- Analysis time per step, in the HTML and JSON reports and on the command line: file probe, picture pass (with the time spent by inspecto on temporal, borders, sharpness and faces, and the time spent waiting for FFmpeg to decode), measurement pass (inspecto vs FFmpeg), each audio track, loudness, bitrate, comparison with the source, face detection, classification, total.
+
+Note
+- Issues ignored in an earlier version may come back: their position or label can change with the new classification.
+
+Validation
+- Replaying Manuel's v11.11 measurement files of five masters (432,700 pairs) gives exactly his decision for every pair, the same inserted frames, and the same 307 final markers, text included.
+
 ## 0.7.0 (2026-12-08)
 
 Editing software warnings left in the export, and inserted frames no longer experimental.

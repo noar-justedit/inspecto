@@ -29,33 +29,72 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// Extrait l'image `frame` en JPEG de 320 px de large.
-pub fn thumbnail(tools: &Tools, path: &Path, stream: u32, frame: i64, rate: f64) -> Option<Vec<u8>> {
+pub fn thumbnail(tools: &Tools, path: &Path, stream: u32, frame: i64, rate: f64, ctl: &crate::control::Control) -> Option<Vec<u8>> {
+    use std::io::Read;
     // FFmpeg écarte les images dont l'horodatage précède -ss : on vise un peu avant l'image voulue.
+    // Lecture comme le lecteur de l'interface (rotation d'affichage appliquée), pas comme l'analyse.
     let t = ((frame.max(0) as f64 - 0.25) / rate.max(1.0)).max(0.0);
-    let out = crate::tools::command(&tools.ffmpeg)
+    let mut child = crate::tools::command(&tools.ffmpeg)
         .args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &format!("{t:.4}"), "-i"])
         .arg(path)
         .args(["-map", &format!("0:{stream}"), "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    // Délai maximal : un fichier réseau qui ne répond plus ne bloque pas l'enregistrement.
+    let status = crate::tools::wait_or_kill_within(&mut child, ctl, Some(THUMB_TIMEOUT)).ok().flatten();
+    let jpeg = reader.join().unwrap_or_default();
+    (status?.success() && !jpeg.is_empty()).then_some(jpeg)
 }
 
-pub fn add_thumbnails(tools: &Tools, r: &mut FileReport) {
-    add_thumbnails_ctl(tools, r, &crate::control::Control::new());
-}
+/// Durée maximale d'extraction d'une vignette.
+const THUMB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Comme `add_thumbnails`, en s'arrêtant si `ctl` est annulé.
-pub fn add_thumbnails_ctl(tools: &Tools, r: &mut FileReport, ctl: &crate::control::Control) {
-    let Some((stream, rate)) = r.media.as_ref().and_then(|m| m.main_video()).map(|v| (v.index, v.frame_rate)) else { return };
-    let path = r.path.clone();
-    for e in r.events.iter_mut().filter(|e| e.start_frame >= 0).take(MAX_THUMBS) {
-        if ctl.cancelled() {
-            return;
+/// Ajoute les vignettes des événements de tous les rapports. Plusieurs FFmpeg tournent en même
+/// temps (une extraction est surtout de l'attente : ouverture du fichier, recherche de l'image
+/// clé, décodage jusqu'à l'image voulue). `progress(faites, total)` est appelé après chaque
+/// vignette. S'arrête si `ctl` est annulé.
+pub fn add_thumbnails(tools: &Tools, reports: &mut [FileReport], ctl: &crate::control::Control, progress: &(dyn Fn(usize, usize) + Sync)) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // (rapport, événement, fichier, flux, image, cadence)
+    let mut jobs = Vec::new();
+    for (ri, r) in reports.iter().enumerate() {
+        let Some((stream, rate)) = r.media.as_ref().and_then(|m| m.main_video()).map(|v| (v.index, v.frame_rate)) else { continue };
+        for (ei, e) in r.events.iter().enumerate().filter(|(_, e)| e.start_frame >= 0).take(MAX_THUMBS) {
+            // Un événement regroupé montre sa première occurrence.
+            let (a, b) = e.occurrences.first().copied().unwrap_or((e.start_frame, e.end_frame));
+            jobs.push((ri, ei, r.path.clone(), stream, (a + b) / 2, rate));
         }
-        // Un événement regroupé montre sa première occurrence.
-        let (a, b) = e.occurrences.first().copied().unwrap_or((e.start_frame, e.end_frame));
-        e.thumbnail = thumbnail(tools, Path::new(&path), stream, (a + b) / 2, rate).map(|j| base64(&j));
+    }
+    let total = jobs.len();
+    let results = std::sync::Mutex::new(Vec::with_capacity(total));
+    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // Chaque FFmpeg décode lui-même sur plusieurs cœurs : la moitié des cœurs en extractions.
+    let par = (crate::frames::workers() / 2).clamp(2, 6).min(total.max(1));
+    std::thread::scope(|s| {
+        for _ in 0..par {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= total || ctl.cancelled() {
+                    return;
+                }
+                let (ri, ei, path, stream, frame, rate) = &jobs[i];
+                let jpeg = thumbnail(tools, Path::new(path), *stream, *frame, *rate, ctl).map(|j| base64(&j));
+                results.lock().unwrap().push((*ri, *ei, jpeg));
+                progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+            });
+        }
+    });
+    for (ri, ei, jpeg) in results.into_inner().unwrap() {
+        reports[ri].events[ei].thumbnail = jpeg;
     }
 }
 
@@ -307,6 +346,13 @@ pub fn to_html(reports: &[FileReport]) -> String {
             h.push_str("</div>");
             if let Some(s) = &r.stream {
                 let _ = write!(h, "<div class=\"label\">Video bitrate per second</div><div class=\"ins\">{}</div>", sparkline(&s.video_mbps_per_second));
+            }
+            if !r.timings.is_empty() {
+                h.push_str("<div class=\"label\">Analysis time per step</div><table><thead><tr><th>Step</th><th>Time</th><th>Detail</th></tr></thead><tbody>");
+                for t in &r.timings {
+                    let _ = write!(h, "<tr><td>{}</td><td class=\"mono\">{:.1} s</td><td>{}</td></tr>", esc(&t.step), t.seconds, esc(&t.detail));
+                }
+                h.push_str("</tbody></table>");
             }
             if !m.audio.is_empty() {
                 h.push_str("<div class=\"label\">Audio</div><table><thead><tr><th>Track</th><th>Format</th><th>Peak</th><th>RMS</th><th>Clipped</th><th>Loudness</th></tr></thead><tbody>");

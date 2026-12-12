@@ -224,6 +224,9 @@ fn run() -> anyhow::Result<i32> {
             r.seconds,
             r.error.as_ref().map(|e| format!("  {e}")).unwrap_or_default()
         );
+        for t in &r.timings {
+            eprintln!("  {:<52} {:>7.1} s  {}", t.step, t.seconds, t.detail);
+        }
         if let Some(csv) = &r.sharpness_dump {
             let stem = std::path::Path::new(&r.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let csv_only = report::Formats { html: false, json: false, csv: true, pdf: false };
@@ -238,9 +241,7 @@ fn run() -> anyhow::Result<i32> {
     }
     analyze::batch_checks(&mut reports, &profile);
     if thumbs {
-        for r in reports.iter_mut() {
-            report::add_thumbnails(&tools, r);
-        }
+        report::add_thumbnails(&tools, &mut reports, &inspecto_core::control::Control::new(), &|_, _| {});
     }
     let name = name.unwrap_or_else(|| report::default_stem(&reports));
     for p in report::write_all(&reports, &out, &name, formats)? {

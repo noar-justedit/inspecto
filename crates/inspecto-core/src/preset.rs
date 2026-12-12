@@ -53,13 +53,31 @@ impl Preset {
     }
 }
 
+/// Presets fournis avec inspecto, proposés dans la liste sans import. Le fichier JSON de
+/// `presets/` est leur seule source (embarqué à la compilation).
+const BUILTIN: &[&str] = &[include_str!("../../../presets/PAD_France_CST-RT-040.json")];
+
+/// Presets fournis avec inspecto, dans l'ordre de la liste.
+pub fn builtin() -> Vec<Preset> {
+    BUILTIN.iter().filter_map(|t| Preset::from_json(t).ok()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::ProfileKind;
 
-    /// Preset livré dans `presets/` : fichier PAD France à importer.
-    const PAD_FRANCE: &str = include_str!("../../../presets/PAD_France_CST-RT-040.json");
+    /// Preset PAD France fourni avec inspecto.
+    const PAD_FRANCE: &str = BUILTIN[0];
+
+    #[test]
+    fn presets_fournis_lisibles() {
+        // Un preset fourni illisible disparaîtrait de la liste sans message : il doit se lire.
+        assert_eq!(builtin().len(), BUILTIN.len());
+        assert_eq!(builtin()[0].name, "PAD France (CST-RT-040)");
+        // Master : avertissements des logiciels de montage cochés, comme le profil Master.
+        assert!(builtin()[0].profile.on("edit_warning"));
+    }
 
     #[test]
     fn preset_pad_france_livre() {

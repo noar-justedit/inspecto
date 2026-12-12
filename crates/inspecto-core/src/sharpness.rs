@@ -43,20 +43,36 @@ pub struct Sample {
     pub tiles: [f32; GRID_W * GRID_H],
 }
 
+/// Variance du Laplacien. Les pixels sont des niveaux entiers ou des moyennes de 4 niveaux
+/// (multiples de 1/4) : chaque Laplacien, son carré et toutes les sommes partielles sont exacts
+/// en f64 (bien sous 2^53 même en 8K). L'ordre des additions ne change donc rien, et le calcul
+/// en bandes sur plusieurs cœurs donne le même résultat au bit près qu'en un seul fil.
 fn lap_var(px: &[f32], w: usize, h: usize) -> f64 {
     if w < 3 || h < 3 {
         return 0.0;
     }
-    let (mut s, mut s2, mut n) = (0f64, 0f64, 0f64);
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            let c = px[y * w + x];
-            let l = (px[(y - 1) * w + x] + px[(y + 1) * w + x] + px[y * w + x - 1] + px[y * w + x + 1] - 4.0 * c) as f64;
-            s += l;
-            s2 += l * l;
-            n += 1.0;
+    let band = |y0: usize, y1: usize| {
+        let (mut s, mut s2, mut n) = (0f64, 0f64, 0f64);
+        for y in y0..y1 {
+            for x in 1..w - 1 {
+                let c = px[y * w + x];
+                let l = (px[(y - 1) * w + x] + px[(y + 1) * w + x] + px[y * w + x - 1] + px[y * w + x + 1] - 4.0 * c) as f64;
+                s += l;
+                s2 += l * l;
+                n += 1.0;
+            }
         }
-    }
+        (s, s2, n)
+    };
+    use rayon::prelude::*;
+    let (threads, per) = crate::frames::bands(w * h, crate::frames::PARALLEL_MIN, h - 2);
+    let parts: Vec<(f64, f64, f64)> = if threads <= 1 {
+        vec![band(1, h - 1)]
+    } else {
+        let spans: Vec<(usize, usize)> = (0..threads).map(|k| (1 + k * per, (1 + (k + 1) * per).min(h - 1))).filter(|(a, b)| a < b).collect();
+        spans.into_par_iter().map(|(a, b)| band(a, b)).collect()
+    };
+    let (s, s2, n) = parts.iter().fold((0f64, 0f64, 0f64), |a, p| (a.0 + p.0, a.1 + p.1, a.2 + p.2));
     let m = s / n;
     s2 / n - m * m
 }
@@ -125,11 +141,20 @@ pub fn half_res(luma: &[u8], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
 pub fn grid(px: &[f32], w: usize, h: usize) -> ([f32; GRID_W * GRID_H], Option<f64>) {
     let (tw, th) = (w / GRID_W, h / GRID_H);
     let mut tiles = [f32::NAN; GRID_W * GRID_H];
-    for ty in 0..GRID_H {
-        for tx in 0..GRID_W {
+    let row = |ty: usize, out: &mut [f32]| {
+        for (tx, t) in out.iter_mut().enumerate() {
             if let Some(v) = region_focus(px, w, tx * tw, ty * th, tw, th) {
-                tiles[ty * GRID_W + tx] = v as f32;
+                *t = v as f32;
             }
+        }
+    };
+    if w * h >= crate::frames::PARALLEL_MIN / 4 && crate::frames::workers() > 1 {
+        // Une rangée de cases par tâche : chaque case est indépendante.
+        use rayon::prelude::*;
+        tiles.par_chunks_mut(GRID_W).enumerate().for_each(|(ty, out)| row(ty, out));
+    } else {
+        for (ty, out) in tiles.chunks_mut(GRID_W).enumerate() {
+            row(ty, out);
         }
     }
     (tiles, best_zone(&tiles))
@@ -180,9 +205,14 @@ impl SharpnessAnalyzer {
     }
 
     pub fn push(&mut self, frame: i64, luma: &[u8], w: usize, h: usize) {
-        let (lap, lap_half, y) = measure(luma, w, h);
-        let (px, hw, hh) = half_res(luma, w, h);
-        let (tiles, focus) = grid(&px, hw, hh);
+        // Mesure du centre et grille de netteté en même temps : deux calculs indépendants.
+        let ((lap, lap_half, y), (tiles, focus)) = rayon::join(
+            || measure(luma, w, h),
+            || {
+                let (px, hw, hh) = half_res(luma, w, h);
+                grid(&px, hw, hh)
+            },
+        );
         self.samples.push(Sample { frame, lap, lap_half, luma: y, focus, tiles });
     }
 
@@ -306,6 +336,48 @@ impl SharpnessAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Laplacien de référence, en un seul fil, sans découpage en bandes.
+    fn lap_var_one(px: &[f32], w: usize, h: usize) -> f64 {
+        let (mut s, mut s2, mut n) = (0f64, 0f64, 0f64);
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let c = px[y * w + x];
+                let l = (px[(y - 1) * w + x] + px[(y + 1) * w + x] + px[y * w + x - 1] + px[y * w + x + 1] - 4.0 * c) as f64;
+                s += l;
+                s2 += l * l;
+                n += 1.0;
+            }
+        }
+        let m = s / n;
+        s2 / n - m * m
+    }
+
+    /// Calcul sur plusieurs cœurs : mêmes nombres, au bit près, qu'en un seul fil.
+    #[test]
+    fn plusieurs_coeurs_resultat_identique() {
+        let (w, h) = (1920usize, 1080usize);
+        let img = texture(w, h, 1);
+        let px: Vec<f32> = img.iter().map(|&v| v as f32).collect();
+        assert_eq!(lap_var(&px, w, h).to_bits(), lap_var_one(&px, w, h).to_bits());
+        // Découpages imposés, quel que soit le nombre de cœurs de la machine de test.
+        for n in [2, 3, 7, 16] {
+            let v = crate::frames::tests::with_bands(n, || lap_var(&px, w, h));
+            assert_eq!(v.to_bits(), lap_var_one(&px, w, h).to_bits(), "{n} bandes");
+        }
+        let (hp0, hw0, hh0) = half_res(&img, w, h);
+        assert_eq!(lap_var(&hp0, hw0, hh0).to_bits(), lap_var_one(&hp0, hw0, hh0).to_bits());
+        let (hp, hw, hh) = half_res(&img, w, h);
+        let (tiles, focus) = grid(&hp, hw, hh);
+        let (tw, th) = (hw / GRID_W, hh / GRID_H);
+        for ty in 0..GRID_H {
+            for tx in 0..GRID_W {
+                let one = region_focus(&hp, hw, tx * tw, ty * th, tw, th).map(|v| v as f32).unwrap_or(f32::NAN);
+                assert_eq!(tiles[ty * GRID_W + tx].to_bits(), one.to_bits());
+            }
+        }
+        assert_eq!(focus, best_zone(&tiles));
+    }
 
     fn texture(w: usize, h: usize, blur: usize) -> Vec<u8> {
         let base: Vec<u8> = (0..w * h).map(|i| ((i * 2654435761usize) >> 7) as u8).collect();

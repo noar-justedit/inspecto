@@ -123,10 +123,9 @@ pub fn absolute(p: &std::path::Path) -> std::path::PathBuf {
 /// Lit les lignes de `stderr` d'un processus dans un fil (sans ça, son tuyau peut se remplir
 /// et bloquer le processus). Garde au plus `max` lignes non vides.
 pub fn collect_stderr(stderr: std::process::ChildStderr, max: usize) -> std::thread::JoinHandle<Vec<String>> {
-    use std::io::BufRead;
     std::thread::spawn(move || {
         let mut v = Vec::new();
-        for l in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+        for l in lines(stderr) {
             if !l.trim().is_empty() && v.len() < max {
                 v.push(l);
             }
@@ -135,19 +134,46 @@ pub fn collect_stderr(stderr: std::process::ChildStderr, max: usize) -> std::thr
     })
 }
 
+/// Lignes d'une sortie de processus, jusqu'à sa fin. Un octet invalide en UTF-8 (nom de fichier
+/// ou métadonnée dans un autre encodage) est remplacé au lieu d'arrêter la lecture : une sortie
+/// qui n'est plus lue remplit le tuyau et bloque le processus.
+pub fn lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
+    use std::io::BufRead;
+    std::io::BufReader::new(r).split(b'\n').map_while(Result::ok).map(|mut b| {
+        if b.last() == Some(&b'\r') {
+            b.pop();
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    })
+}
+
 /// Attend la fin d'un processus en surveillant l'arrêt demandé par l'utilisateur : le
 /// processus est tué si l'analyse est arrêtée. Renvoie `None` dans ce cas.
 pub fn wait_or_kill(child: &mut std::process::Child, ctl: &crate::control::Control) -> std::io::Result<Option<std::process::ExitStatus>> {
+    wait_or_kill_within(child, ctl, None)
+}
+
+/// Comme `wait_or_kill`, et le processus est aussi tué s'il dure plus que `limit`. Tué aussi si
+/// son état ne peut pas être lu : il ne reste jamais en arrière-plan.
+pub fn wait_or_kill_within(child: &mut std::process::Child, ctl: &crate::control::Control, limit: Option<std::time::Duration>) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = limit.map(|l| std::time::Instant::now() + l);
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     loop {
-        if ctl.cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if ctl.cancelled() || deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            kill(child);
             return Ok(None);
         }
-        if let Some(st) = child.try_wait()? {
-            return Ok(Some(st));
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(Some(st)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                kill(child);
+                return Err(e);
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
     }
 }
 
@@ -176,5 +202,16 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lignes_lues_jusqu_au_bout() {
+        // Un octet invalide en UTF-8 (Latin-1 « é ») n'arrête pas la lecture ; fins de ligne Windows.
+        let out = b"frame=1\r\nerreur caf\xe9\nframe=3\n";
+        let v: Vec<String> = super::lines(&out[..]).collect();
+        assert_eq!(v, ["frame=1", "erreur caf\u{fffd}", "frame=3"]);
     }
 }

@@ -4,7 +4,7 @@ Automatic picture and audio QC, by exception. inspecto analyses camera files, pr
 delivery masters without supervision and only reports the sections that need a human look,
 with timecode and a thumbnail. It does not replace your eyes: it tells you where to look.
 
-![inspecto: files, checks, viewer with the selected issue, timeline](docs/screenshots/main.png)
+![inspecto: files, checks, viewer with crushed blacks highlighted, issues, timeline](docs/screenshots/main.png)
 
 Two ready-made profiles:
 
@@ -13,13 +13,15 @@ Two ready-made profiles:
 
 Every check can be turned on or off, and tuned, before the analysis.
 
+<img src="docs/screenshots/checks.png" alt="Checks panel: checks grouped by File, Motion, Picture, Audio and Reference" width="320">
+
 ## Checks
 
 | Group | Checks |
 |---|---|
 | File | decoding errors and truncated files, bitrate per second, I/P/B frame types, timecode consistency, duplicate files, delivery specification |
-| Motion | repeated frames, freezes, cadence (24 in 25, retimes), posterization, inserted black, white or uniform frames, dropped frames at regular intervals*, interlacing and field order (only for files not flagged as progressive) |
-| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, soft face*, upscaled picture*, editing software warnings left in the export* (Premiere Pro Warp Stabilizer / Morph Cut banner, red Media Offline screen; off by default) |
+| Motion | repeated frames, freezes, frame rate conversions (e.g. 23.976 -> 25), retimes, cadences, posterization, inserted black, white or uniform frames, dropped frames at regular intervals*, interlacing and field order (only for files not flagged as progressive) |
+| Picture | crushed blacks and clipped whites, broadcast legal range (16-235), over-saturation, RGB gamut over / under (EBU R103), black and white sections, log look (missing LUT?), black borders, letterbox, rotation, letterbox size changes*, repeated lines (tape transfers), loss of focus*, soft face*, upscaled picture*, editing software warnings left in the export* (Premiere Pro Warp Stabilizer / Morph Cut banner, red Media Offline screen; on by default for masters) |
 | Audio | peaks, clipping, DC offset, silence and muted tracks, dropouts, stereo phase, true peak, loudness against a standard (integrated, short-term, LRA), test tone |
 | Reference | PSNR and SSIM against a source file |
 
@@ -38,6 +40,8 @@ Add clips with Browse (or Add folder, or drag and drop), then Analyze. Select a 
 - zoom: Cmd + wheel (Ctrl + wheel on Windows), Cmd + / Cmd − / Cmd 0, or the − + FIT 1:1 buttons; drag the zoomed picture to pan;
 - transport: IN, previous issue, previous frame, play, next frame, next issue, OUT, loop between IN and OUT;
 - below: the selected issue with its detail, and the full media information;
+- black borders: when a border issue is selected, the border area blinks in red on the picture;
+- crushed blacks and clipped highlights: when one of these issues is selected, the pixels at black or at peak white blink with red stripes (zebra);
 - the timeline shows the picture issues, the shots found by the analysis (one block per shot,
   in alternating greys like an editing timeline, with its thumbnail, number and length; the
   Picture line is shaded the same way; click a shot to go to its first frame) and one line per audio channel (A1 L, A1 R, A2…),
@@ -90,9 +94,9 @@ layout, start timecode… A field left on "Any" is not checked. Every difference
 the report says COMPLIANT or NOT COMPLIANT. Save the profile to keep the spec; Import / Export
 exchange it as a JSON file. inspecto compares what the file declares, not the full MXF structure.
 
-**PAD France.** `presets/PAD_France_CST-RT-040.json` is a preset to import, from the
+**PAD France.** The PAD France preset comes with inspecto: choose it in Presets > Load. It follows the
 CST-RT-040-TV recommendation (v1.2, 2016): Master
-checks, loudness -23 LUFS (±1 LU above two minutes; maximum with short-term ≤ -20 LUFS up to two
+checks (editing software warnings included), loudness -23 LUFS (±1 LU above two minutes; maximum with short-term ≤ -20 LUFS up to two
 minutes), true peak -3 dBTP, RGB gamut 5-246, and the PAD file spec (MXF, 1920×1080, 25i, MPEG-2
 4:2:2 50 Mb/s, 8 mono PCM 24-bit 48 kHz tracks). The codec is our reading of the AS-10 shim named
 by the document: check it against your broadcaster's own sheet.
@@ -109,6 +113,15 @@ The interface is in English; French is in Settings (gear button, top right).
 The files are named after the analysed file and the date and time of the save (UTC), for
 example `inspecto_TheHive_20261208-1430.*` (`+3` after the name for a batch of four files); if
 the folder already holds a report with that name, the new one is named `… 2`, and so on. The HTML report contains images of your media.
+
+During the analysis, the row of the file being analysed fills up with its progress, and the
+status line gives the time left for this file and for the whole batch.
+
+<img src="docs/screenshots/progress.png" alt="File list during the analysis: the row fills up, with the percentage and the time left" width="400">
+
+The HTML and JSON reports, and the command line, give the time of each step of the analysis
+(decoding, measurements, audio, faces, classification), with the share of inspecto's own work
+and of the wait for FFmpeg. The reading passes run in parallel: the longest one sets the total.
 
 ## Command line
 
@@ -164,6 +177,9 @@ Requirements on the Mac: [Rust](https://rustup.rs) and the Xcode command line to
    integrity check as Windows runs at launch) and deletes it if it is damaged. To check a copy
    on another machine: `python3 scripts/check_nsis.py inspecto_vX.Y.Z_windows_setup.exe`.
 
+On Mac, ProRes 4:2:2 is decoded by the Mac's hardware decoder (VideoToolbox), with FFmpeg's
+software decoder as fallback; `INSPECTO_NO_HWACCEL=1` turns it off (start the app from the Terminal with `INSPECTO_NO_HWACCEL=1 /Applications/inspecto.app/Contents/MacOS/inspecto`). Apple's decoder and FFmpeg's do not give bit-identical pictures: measurements of a ProRes file can differ very slightly between Mac and Windows.
+
 FFmpeg (LGPL) is prepared by the build scripts the first time and kept in `vendor/ffmpeg/`:
 built from source for macOS (about 15 min, once), downloaded from BtbN for Windows (one dated
 build, verified by its SHA-256). `scripts/fetch_ffmpeg.command` prepares both at once. To change
@@ -184,7 +200,10 @@ neighbouring frames of the same shot, or when a regular pattern confirms it, so 
 natural motion is not reported. He validated it on a finished feature film and on a master with
 known defects. Since 0.6.1 inserted uniform frames follow his method v11.6: what counts is an
 abrupt interruption of the picture by one or a few uniform frames (render error, gap in the
-edit), not the black itself, so titles, credits and dark scenes are not reported.
+edit), not the black itself, so titles, credits and dark scenes are not reported. Since 0.8.0
+the temporal detector follows his method v11.11: posterization is confirmed on the same
+measurements as every other repeat, repeat patterns are classified (frame rate conversion,
+retime, posterization, cadence, hold) and repeats inside intentional black are left out.
 
 ## Licence
 

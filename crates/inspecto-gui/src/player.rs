@@ -41,14 +41,32 @@ fn even(x: u32) -> u32 {
     (x / 2 * 2).max(2)
 }
 
+/// Numéro d'image affichée, unique dans toute l'appli (jamais 0).
+fn next_picture_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Image décodée pour le lecteur : l'image affichée et la luminance Y de la source (8 bits, plage
+/// de la source), à la même taille.
+pub struct Pic {
+    pub img: ColorImage,
+    pub luma: Vec<u8>,
+}
+
 /// Décode des images RVBA à partir de `frame`, à la taille (w, h), dans un canal borné.
 /// Le processus s'arrête dès que le récepteur est abandonné.
-fn spawn_video(tools: &Tools, m: &Media, frame: i64, w: u32, h: u32, count: Option<u32>) -> Receiver<ColorImage> {
-    let (tx, rx) = mpsc::sync_channel::<ColorImage>(3);
+fn spawn_video(tools: &Tools, m: &Media, frame: i64, w: u32, h: u32, count: Option<u32>) -> Receiver<Pic> {
+    let (tx, rx) = mpsc::sync_channel::<Pic>(3);
     let mut cmd = inspecto_core::tools::command(&tools.ffmpeg);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &seek_seconds(frame, m.fps), "-i"])
         .arg(&m.path)
-        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &format!("scale={w}:{h}:flags=bilinear,format=rgba")]);
+        // L'image RVBA, et dans le canal alpha la luminance Y de la source sur 8 bits (zébra des
+        // niveaux), réduite de la même façon. Deux réductions séparées : l'image RVBA reste celle
+        // d'une conversion directe.
+        .args(["-an", "-sn", "-dn", "-filter_complex", &format!(
+            "[0:v:0]split[a][b];[a]scale={w}:{h}:flags=bilinear,format=rgba[c];[b]scale={w}:{h}:flags=bilinear,format=yuv444p,extractplanes=y[y];[c][y]alphamerge[out]"
+        ), "-map", "[out]"]);
     if let Some(n) = count {
         cmd.args(["-frames:v", &n.to_string()]);
     }
@@ -58,8 +76,9 @@ fn spawn_video(tools: &Tools, m: &Media, frame: i64, w: u32, h: u32, count: Opti
         let mut out = child.stdout.take().unwrap();
         let mut buf = vec![0u8; (w * h * 4) as usize];
         while out.read_exact(&mut buf).is_ok() {
+            let luma: Vec<u8> = buf.chunks_exact_mut(4).map(|px| std::mem::replace(&mut px[3], 255)).collect();
             let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &buf);
-            if tx.send(img).is_err() {
+            if tx.send(Pic { img, luma }).is_err() {
                 break;
             }
         }
@@ -199,9 +218,9 @@ const REVERSE_MAX_FRAMES: i64 = 16;
 /// Lecture arrière : un fil décode des paquets d'images de plus en plus tôt dans le fichier et
 /// les envoie de la dernière à la première. Aux vitesses ×2, ×4, ×8, seule une image sur 2, 4
 /// ou 8 est gardée (celles qui seront montrées) : la mémoire reste bornée. Le son est coupé.
-fn spawn_reverse(tools: &Tools, m: &Media, from: i64, w: u32, h: u32, step: i64) -> Receiver<(i64, ColorImage)> {
+fn spawn_reverse(tools: &Tools, m: &Media, from: i64, w: u32, h: u32, step: i64) -> Receiver<(i64, Pic)> {
     let step = step.max(1);
-    let (tx, rx) = mpsc::sync_channel::<(i64, ColorImage)>(4);
+    let (tx, rx) = mpsc::sync_channel::<(i64, Pic)>(4);
     let (tools, m) = (tools.clone(), m.clone());
     std::thread::spawn(move || {
         let chunk = ((m.fps * 0.5).round() as i64).clamp(4, REVERSE_MAX_FRAMES) * step;
@@ -210,7 +229,7 @@ fn spawn_reverse(tools: &Tools, m: &Media, from: i64, w: u32, h: u32, step: i64)
             let start = (end - chunk).max(0);
             let rx = spawn_video(&tools, &m, start, w, h, Some((end - start) as u32));
             // On garde les images end-1, end-1-step, end-1-2*step…
-            let kept: Vec<(i64, ColorImage)> = rx.iter().enumerate().map(|(i, img)| (start + i as i64, img)).filter(|(f, _)| (end - 1 - f) % step == 0).collect();
+            let kept: Vec<(i64, Pic)> = rx.iter().enumerate().map(|(i, img)| (start + i as i64, img)).filter(|(f, _)| (end - 1 - f) % step == 0).collect();
             if kept.is_empty() {
                 return;
             }
@@ -244,8 +263,8 @@ fn next_speed(current: i32, forward: bool) -> i32 {
 }
 
 enum Stream {
-    Forward(Receiver<ColorImage>),
-    Reverse(Receiver<(i64, ColorImage)>),
+    Forward(Receiver<Pic>),
+    Reverse(Receiver<(i64, Pic)>),
 }
 
 pub struct Player {
@@ -263,6 +282,11 @@ pub struct Player {
     pub looping: bool,
     muted: Arc<AtomicBool>,
     texture: Option<TextureHandle>,
+    /// Luminance de l'image affichée (zébra des niveaux), sa taille, et le numéro de l'image
+    /// affichée : unique dans toute l'appli (`next_picture_id`), il ne se répète pas d'un fichier
+    /// à l'autre, ce qui permet de garder en cache ce qui est calculé sur l'image.
+    luma: Option<(Vec<u8>, [usize; 2])>,
+    pub shown: u64,
     preview: (u32, u32),
     stream: Option<Stream>,
     video_next: i64,
@@ -270,7 +294,7 @@ pub struct Player {
     play_t0: Instant,
     play_from: i64,
     still_tx: Sender<i64>,
-    still_rx: Receiver<(i64, Option<ColorImage>)>,
+    still_rx: Receiver<(i64, Option<Pic>)>,
     still_wanted: Option<i64>,
     /// L'image demandée n'a pas pu être décodée (fin réelle du fichier, fichier retiré).
     pub no_picture: bool,
@@ -284,7 +308,7 @@ impl Player {
         let ph = even((media.height as f64 * pw as f64 / media.width.max(1) as f64).round() as u32);
         // Arrêt sur image : un fil dédié décode la dernière image demandée, en pleine résolution.
         let (still_tx, req_rx) = mpsc::channel::<i64>();
-        let (res_tx, still_rx) = mpsc::channel::<(i64, Option<ColorImage>)>();
+        let (res_tx, still_rx) = mpsc::channel::<(i64, Option<Pic>)>();
         {
             let (tools, m) = (tools.clone(), media.clone());
             std::thread::spawn(move || {
@@ -313,6 +337,8 @@ impl Player {
             looping: false,
             muted: Arc::new(AtomicBool::new(false)),
             texture: None,
+            luma: None,
+            shown: 0,
             preview: (pw, ph),
             stream: None,
             video_next: 0,
@@ -491,7 +517,9 @@ impl Player {
         self.play_from + (secs * self.media.fps * self.speed as f64).floor() as i64
     }
 
-    fn show(&mut self, ctx: &egui::Context, img: ColorImage) {
+    fn show(&mut self, ctx: &egui::Context, Pic { img, luma }: Pic) {
+        self.luma = Some((luma, img.size));
+        self.shown = next_picture_id();
         match &mut self.texture {
             Some(t) => t.set(img, TextureOptions::LINEAR),
             None => self.texture = Some(ctx.load_texture("player", img, TextureOptions::LINEAR)),
@@ -571,6 +599,10 @@ impl Player {
         self.texture.as_ref()
     }
 
+    pub fn luma(&self) -> Option<(&[u8], [usize; 2])> {
+        self.luma.as_ref().map(|(l, s)| (l.as_slice(), *s))
+    }
+
     pub fn aspect(&self) -> f32 {
         self.media.width.max(1) as f32 / self.media.height.max(1) as f32
     }
@@ -578,7 +610,16 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
-    use super::next_speed;
+    use super::{next_picture_id, next_speed};
+
+    #[test]
+    fn numeros_d_image_uniques() {
+        // Le cache du zébra repose sur ce numéro : deux images, même de deux lecteurs, diffèrent.
+        let a: Vec<u64> = (0..1000).map(|_| next_picture_id()).collect();
+        let b: std::collections::HashSet<_> = a.iter().collect();
+        assert_eq!(b.len(), a.len());
+        assert!(!a.contains(&0));
+    }
 
     #[test]
     fn j_k_l() {

@@ -15,6 +15,9 @@ cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 
 FFMPEG_VERSION="8.1"
+# Build Mac : version + options. Changer cette valeur fait recompiler le FFmpeg Mac déjà présent.
+# VideoToolbox (décodage ProRes matériel d'Apple) : framework système, compatible LGPL.
+MAC_BUILD="${FFMPEG_VERSION} videotoolbox"
 WIN_TAG="autobuild-2026-11-30-12-45"
 WIN_ZIP="ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-8.1.zip"
 WIN_SHA256="a38f0e8a61686838186ac51e7b81afe3e23a5950b5e9346b38114689da8e02bc"
@@ -36,7 +39,7 @@ trap 'rm -rf "$WORK"' EXIT
 if [[ $WANT_MAC == 1 ]]; then
   [[ "$(uname)" == "Darwin" ]] || { echo "The macOS FFmpeg can only be built on a Mac."; exit 1; }
   if [[ -x vendor/ffmpeg/mac/ffmpeg && -x vendor/ffmpeg/mac/ffprobe && -f vendor/ffmpeg/mac/LICENSE.txt \
-        && "$(cat vendor/ffmpeg/mac/VERSION 2>/dev/null)" == "$FFMPEG_VERSION" && "${FORCE:-0}" != "1" ]]; then
+        && "$(cat vendor/ffmpeg/mac/VERSION 2>/dev/null)" == "$MAC_BUILD" && "${FORCE:-0}" != "1" ]]; then
     echo "macOS FFmpeg ${FFMPEG_VERSION} already present."
   else
     command -v clang >/dev/null || { echo "Xcode command line tools missing: xcode-select --install"; exit 1; }
@@ -60,7 +63,7 @@ if [[ $WANT_MAC == 1 ]]; then
       ( cd "$SRC" && ./configure \
           --arch="$ARCH" --cc="clang -arch $ARCH" --enable-cross-compile \
           --extra-cflags="-mmacosx-version-min=11.0" --extra-ldflags="-mmacosx-version-min=11.0" \
-          --disable-gpl --disable-nonfree --disable-autodetect --enable-zlib \
+          --disable-gpl --disable-nonfree --disable-autodetect --enable-zlib --enable-videotoolbox \
           --enable-static --disable-shared --disable-doc --disable-ffplay --disable-network \
           --disable-debug ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null \
         && make -j"$(sysctl -n hw.ncpu)" ffmpeg ffprobe >/dev/null )
@@ -70,7 +73,7 @@ if [[ $WANT_MAC == 1 ]]; then
       chmod +x "vendor/ffmpeg/mac/$B"
     done
     cp "$WORK/src-arm64/COPYING.LGPLv2.1" vendor/ffmpeg/mac/LICENSE.txt
-    echo "$FFMPEG_VERSION" > vendor/ffmpeg/mac/VERSION
+    echo "$MAC_BUILD" > vendor/ffmpeg/mac/VERSION
     echo "macOS FFmpeg ready: $(vendor/ffmpeg/mac/ffmpeg -version | head -1)"
   fi
 fi

@@ -17,7 +17,7 @@ impl TcBase {
         let fps = rate.round().max(1.0) as u32;
         TcBase {
             fps,
-            drop: drop && fps % 30 == 0,
+            drop: drop && fps.is_multiple_of(30),
         }
     }
 
@@ -32,7 +32,7 @@ impl TcBase {
     pub fn parse(&self, tc: &str) -> Option<i64> {
         let parts: Vec<i64> = tc
             .trim()
-            .split(|c| c == ':' || c == ';' || c == '.')
+            .split([':', ';', '.'])
             .map(|p| p.parse().ok())
             .collect::<Option<_>>()?;
         if parts.len() != 4 {

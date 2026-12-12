@@ -5,6 +5,7 @@
 
 mod checks;
 mod draw;
+mod eta;
 mod filter;
 mod i18n;
 mod player;
@@ -57,6 +58,12 @@ struct Shared {
     saving: bool,
     current: usize,
     progress: f32,
+    /// Quantité de travail de chaque fichier (pixels d'image à lire), pour le temps restant.
+    works: Vec<Option<f64>>,
+    /// Temps d'analyse du fichier en cours, pauses retirées.
+    clock: Option<eta::Clock>,
+    /// Fichiers déjà analysés : travail et temps.
+    done: eta::Done,
     reports: Vec<Option<FileReport>>,
     status: String,
 }
@@ -91,6 +98,8 @@ pub struct App {
     /// Profil choisi en haut de la fenêtre (le profil courant peut s'en écarter).
     source: ProfileSource,
     custom_profiles: Vec<Preset>,
+    /// Presets fournis avec inspecto (non enregistrés : relus à chaque lancement).
+    builtin_presets: Vec<Preset>,
     /// Nom en cours de saisie dans la fenêtre « Enregistrer comme profil ».
     profile_name: Option<String>,
     /// Groupes de contrôles repliés, et contrôle dont les réglages sont ouverts.
@@ -119,6 +128,8 @@ pub struct App {
     view: viewer::View,
     /// Largeur de l'image « ajustée » dans l'aperçu (sert au bouton 1:1).
     preview_fit_w: f32,
+    /// Zébra des niveaux : (image du lecteur, niveau, texture), refait quand l'image change.
+    zebra: Option<(u64, viewer::Level, egui::TextureHandle)>,
     /// Hauteur des infos du média, mesurée à l'image précédente.
     media_h: f32,
     /// Formats du rapport, choisis dans la fenêtre « Enregistrer le rapport ».
@@ -150,6 +161,7 @@ impl App {
             profile: saved.profile.unwrap_or_else(|| Profile::new(ProfileKind::Rushes)),
             source: saved.source.unwrap_or(ProfileSource::Rushes),
             custom_profiles: saved.custom_profiles,
+            builtin_presets: inspecto_core::preset::builtin(),
             profile_name: None,
             collapsed: BTreeSet::new(),
             open_settings: None,
@@ -168,6 +180,7 @@ impl App {
             timeline: TimelineState::default(),
             view: viewer::View::default(),
             preview_fit_w: 1.0,
+            zebra: None,
             media_h: 130.0,
             formats: saved.formats.unwrap_or_default(),
             report_dialog: false,
@@ -180,10 +193,13 @@ impl App {
             viewer_hovered: false,
         };
         update::check(inspecto_core::VERSION, app.update.clone(), cc.egui_ctx.clone());
-        if let ProfileSource::Custom(i) = app.source {
-            if i >= app.custom_profiles.len() {
-                app.source = ProfileSource::Rushes;
-            }
+        let gone = match app.source {
+            ProfileSource::Custom(i) => i >= app.custom_profiles.len(),
+            ProfileSource::Builtin(i) => i >= app.builtin_presets.len(),
+            _ => false,
+        };
+        if gone {
+            app.source = ProfileSource::Rushes;
         }
         // Fichiers passés en argument (ligne de commande, « Ouvrir avec » sous Windows).
         let args: Vec<PathBuf> = std::env::args().skip(1).map(|a| inspecto_core::tools::absolute(Path::new(&a))).collect();
@@ -257,6 +273,9 @@ impl App {
             let mut s = shared.lock().unwrap();
             s.running = true;
             s.reports = vec![None; files.len()];
+            s.works = vec![None; files.len()];
+            s.done = eta::Done::default();
+            s.clock = None;
             s.status.clear();
         }
         let ctx = ctx.clone();
@@ -272,6 +291,9 @@ impl App {
                 }
             }
             let _finish = Finish(shared.clone(), ctx.clone());
+            // Quantité de travail de chaque fichier, pour le temps restant du lot.
+            let works: Vec<Option<f64>> = files.iter().map(|f| work_of(&tools, f, ranges.get(&inspecto_core::tools::absolute(f).display().to_string()))).collect();
+            shared.lock().unwrap().works = works.clone();
             let mut done = Vec::new();
             for (i, f) in files.iter().enumerate() {
                 if control.cancelled() {
@@ -281,6 +303,7 @@ impl App {
                     let mut s = shared.lock().unwrap();
                     s.current = i;
                     s.progress = 0.0;
+                    s.clock = Some(eta::Clock::new(control.paused()));
                 }
                 let sh = shared.clone();
                 let c2 = ctx.clone();
@@ -298,8 +321,15 @@ impl App {
                     r.apply_ignored(keys);
                 }
                 r.set_range(ranges.get(&r.path).cloned());
-                if let Some(slot) = shared.lock().unwrap().reports.get_mut(i) {
-                    *slot = Some(r.clone());
+                {
+                    let mut s = shared.lock().unwrap();
+                    if let (Some(w), Some(c)) = (works[i], s.clock) {
+                        s.done.work += w;
+                        s.done.active += c.active();
+                    }
+                    if let Some(slot) = s.reports.get_mut(i) {
+                        *slot = Some(r.clone());
+                    }
                 }
                 done.push((i, r));
                 ctx.request_repaint();
@@ -340,9 +370,13 @@ impl App {
         std::thread::spawn(move || {
             // Les défauts hors de la zone d'analyse de chaque fichier ne vont pas dans le rapport.
             let mut reports: Vec<FileReport> = shared.lock().unwrap().reports.iter().flatten().map(|r| r.for_report()).collect();
-            for r in reports.iter_mut() {
-                report::add_thumbnails(&tools, r);
-            }
+            let progress = |done: usize, total: usize| {
+                shared.lock().unwrap().status = format!("{} {done} / {total}", t(lang, "Preparing thumbnails"));
+                ctx.request_repaint();
+            };
+            report::add_thumbnails(&tools, &mut reports, &Control::new(), &progress);
+            shared.lock().unwrap().status = t(lang, "Writing report").into();
+            ctx.request_repaint();
             // Nom : fichier analysé, date et heure ; un rapport déjà présent n'est pas écrasé (« … 2 »).
             let stem = report::free_stem(&dir, &report::default_stem(&reports), formats);
             let res = report::write_all(&reports, &dir, &stem, formats);
@@ -1099,6 +1133,7 @@ impl App {
             let s = self.shared.lock().unwrap();
             // Pour la liste, le verdict de chaque fichier suffit (pas de copie des rapports).
             let (cur, prog, analysing) = (s.current, s.progress, s.running);
+            let file_left = s.clock.and_then(|c| eta::file_left(prog, c.active()));
             let reports: Vec<Option<Verdict>> = s.reports.iter().map(|r| r.as_ref().map(|r| r.verdict)).collect();
             drop(s);
             // Place laissée en bas : état, profil, analyse, rapport.
@@ -1122,7 +1157,8 @@ impl App {
                 }
                 for (i, f) in self.files.iter().enumerate() {
                     let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let resp = row(ui, self.selected == Some(i), |ui| {
+                    let fill = (analysing && i == cur && reports.get(i).copied().flatten().is_none()).then_some(prog);
+                    let resp = row_progress(ui, self.selected == Some(i), fill, |ui| {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icon_button(ui, Icon::Folder, reveal_label(lang), true, true) {
@@ -1139,7 +1175,11 @@ impl App {
                                     None if analysing && i == cur => {
                                         // Lectures finies : l'étape en cours plutôt qu'un 100 % muet.
                                         let stage = self.control.stage();
-                                        let text = if prog >= 0.999 && !stage.is_empty() { format!("{}…", t(lang, stage)) } else { format!("{:.0} %", prog * 100.0) };
+                                        let text = match (prog >= 0.999 && !stage.is_empty(), file_left) {
+                                            (true, _) => format!("{}…", t(lang, stage)),
+                                            (false, Some(l)) if !self.control.paused() => format!("{:.0} % · {}", prog * 100.0, eta::format(l)),
+                                            _ => format!("{:.0} %", prog * 100.0),
+                                        };
                                         ui.label(RichText::new(text).font(mono(11.0)).color(BLUE));
                                     }
                                     None => {}
@@ -1204,7 +1244,10 @@ impl App {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     let h = 22.0 + 44.0 + 20.0;
                     ui.add_space((ui.available_height() - h).max(0.0));
-                    let st = self.shared.lock().unwrap().status.clone();
+                    let st = {
+                        let s = self.shared.lock().unwrap();
+                        if s.status.is_empty() && s.running && !self.control.paused() { time_left(&s, lang).unwrap_or_default() } else { s.status.clone() }
+                    };
                     ui.add(egui::Label::new(RichText::new(st).size(11.5).color(TEXT3)).truncate());
                     ui.add_space(4.0);
                     section(ui, t(lang, "Profile"));
@@ -1239,7 +1282,15 @@ impl App {
                 };
                 if action_button(ui, text, c, bg, half, Breathe::OnHover, true) {
                     self.control.set_paused(!paused);
-                    self.shared.lock().unwrap().status = if paused { String::new() } else { t(lang, "Analysis paused").into() };
+                    let mut s = self.shared.lock().unwrap();
+                    if let Some(c) = s.clock.as_mut() {
+                        if paused {
+                            c.resume();
+                        } else {
+                            c.pause();
+                        }
+                    }
+                    s.status = if paused { String::new() } else { t(lang, "Analysis paused").into() };
                 }
                 if action_button(ui, t(lang, "Stop"), RED, egui::Color32::from_rgb(0x34, 0x18, 0x19), half, Breathe::Always, !self.control.cancelled()) {
                     self.control.cancel();
@@ -1536,4 +1587,39 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("inspecto", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Quantité de travail d'un fichier pour le temps restant : pixels d'image à lire (zone d'analyse
+/// comprise). Sans image, la durée compte comme une petite image. None si le fichier ne se lit pas.
+fn work_of(tools: &Tools, path: &Path, range: Option<&AnalysisRange>) -> Option<f64> {
+    let info = inspecto_core::probe::probe(tools, path).ok()?;
+    match info.main_video() {
+        Some(v) => {
+            let fps = if v.frame_rate > 0.0 { v.frame_rate } else { 25.0 };
+            let frames = match range {
+                Some(r) => (r.end - r.start + 1).max(1) as f64,
+                None => v.nb_frames.map(|n| n as f64).unwrap_or(v.duration_s.unwrap_or(info.duration_s) * fps),
+            };
+            Some(frames * (v.width as f64 * v.height as f64).max(1.0))
+        }
+        None => Some(info.duration_s * 25.0 * 100_000.0),
+    }
+}
+
+/// « Temps restant » du fichier en cours et, s'il en reste d'autres, de tout le lot.
+fn time_left(s: &Shared, lang: Lang) -> Option<String> {
+    let c = s.clock?;
+    let file = eta::file_left(s.progress, c.active())?;
+    let pending = s.works.get(s.current + 1..).unwrap_or(&[]);
+    let label = t(lang, "Time left");
+    // Deux-points : espace insécable avant en français.
+    let sep = if lang == Lang::Fr { "\u{a0}: " } else { ": " };
+    if pending.is_empty() {
+        return Some(format!("{label}{sep}{}", eta::format(file)));
+    }
+    let all = eta::batch_left(Some(file), s.done, (s.works.get(s.current).copied().flatten(), s.progress, c.active()), pending);
+    Some(match all {
+        Some(a) => format!("{label}{sep}{} ({}{sep}{})", eta::format(file), t(lang, "all files"), eta::format(a)),
+        None => format!("{label}{sep}{}", eta::format(file)),
+    })
 }

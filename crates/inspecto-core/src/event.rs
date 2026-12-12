@@ -43,6 +43,10 @@ pub struct Event {
     /// Événement regroupé : positions (début, fin) de chaque occurrence. Vide sinon.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub occurrences: Vec<(i64, i64)>,
+    /// Zone de l'image en cause, en pixels du flux vidéo : épaisseurs haut, bas, gauche, droite
+    /// (bords noirs). Le lecteur la fait clignoter.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub area: Option<[u32; 4]>,
 }
 
 /// Contexte timecode d'un fichier : convertit les numéros d'image en TC source.
@@ -61,27 +65,23 @@ impl TcCtx {
     }
 
     pub fn event(&self, check: &str, severity: Severity, a: i64, b: i64, label: impl Into<String>, detail: impl Into<String>) -> Event {
-        Event {
-            check: check.into(),
-            severity,
-            start_frame: a,
-            end_frame: b,
-            tc_in: self.tc(a),
-            tc_out: self.tc(b),
-            label: label.into(),
-            detail: detail.into(),
-            experimental: false,
-            track: None,
-            channel: None,
-            thumbnail: None,
-            id: 0,
-            ignored: false,
-            occurrences: Vec::new(),
-        }
+        Event { start_frame: a, end_frame: b, tc_in: self.tc(a), tc_out: self.tc(b), ..Event::whole(check, severity, label, detail) }
     }
 
     /// Événement qui concerne le fichier entier (pas de position).
     pub fn whole(&self, check: &str, severity: Severity, label: impl Into<String>, detail: impl Into<String>) -> Event {
+        Event::whole(check, severity, label, detail)
+    }
+
+    pub fn frame_of_seconds(&self, s: f64) -> i64 {
+        (s * self.rate).round() as i64
+    }
+}
+
+impl Event {
+    /// Événement sans position (fichier entier), sans piste ni vignette : la base de tous les
+    /// événements, complétée ensuite (`TcCtx::event` pour une position).
+    pub fn whole(check: &str, severity: Severity, label: impl Into<String>, detail: impl Into<String>) -> Event {
         Event {
             check: check.into(),
             severity,
@@ -98,15 +98,10 @@ impl TcCtx {
             id: 0,
             ignored: false,
             occurrences: Vec::new(),
+            area: None,
         }
     }
 
-    pub fn frame_of_seconds(&self, s: f64) -> i64 {
-        (s * self.rate).round() as i64
-    }
-}
-
-impl Event {
     /// Clé stable d'un événement, pour retrouver ce que l'utilisateur a ignoré quand le fichier
     /// est analysé de nouveau : même contrôle, même position, même piste, même libellé.
     pub fn key(&self) -> String {
@@ -149,6 +144,12 @@ pub fn group(events: Vec<Event>, gap: i64, ctx: &TcCtx) -> Vec<Event> {
                     g.occurrences.push((g.start_frame, g.end_frame));
                 }
                 g.occurrences.push((e.start_frame, e.end_frame));
+                // Zone : la plus large de chaque côté, pour couvrir toutes les occurrences.
+                if let (Some(a), Some(b)) = (g.area.as_mut(), e.area) {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x = (*x).max(y);
+                    }
+                }
                 g.end_frame = g.end_frame.max(e.end_frame);
                 g.tc_out = ctx.tc(g.end_frame);
                 let first: Vec<String> = g.occurrences.iter().take(6).map(|(a, _)| ctx.tc(*a)).collect();

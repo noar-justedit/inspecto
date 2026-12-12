@@ -29,6 +29,15 @@ fn make(t: &Tools, dir: &TempDir, name: &str, args: &[&str]) -> PathBuf {
     out
 }
 
+/// Mesures image par image d'un fichier (sans entrelacement ni écrans), comme la passe image de
+/// l'analyse.
+fn measure(t: &Tools, f: &Path, container: &str, v: &inspecto_core::probe::VideoStream) -> Vec<inspecto_core::stats::FrameStats> {
+    let mut m = inspecto_core::stats::Measurer::new(v, false);
+    let r = inspecto_core::frames::for_each_frame(t, f, container, v, None, &Control::new(), |_, pic| m.push(pic)).unwrap();
+    assert!(r.frames > 0, "no picture decoded: {:?}", r.errors);
+    m.finish(None).unwrap()
+}
+
 fn master() -> Profile {
     Profile::new(ProfileKind::Master)
 }
@@ -103,7 +112,7 @@ fn chemin_relatif() {
 fn video_sans_dimensions() {
     let Some(t) = tools() else { return };
     let v = inspecto_core::probe::VideoStream::default();
-    let r = inspecto_core::frames::for_each_gray_frame(&t, Path::new("x.mov"), "mov", &v, None, &Control::new(), |_, _| {});
+    let r = inspecto_core::frames::for_each_frame(&t, Path::new("x.mov"), "mov", &v, None, &Control::new(), |_, _| {});
     assert!(r.is_err());
     // Début d'un flux TS : ffprobe y voit une vidéo sans taille, ou rien du tout.
     let dir = TempDir::new("it").unwrap();
@@ -294,7 +303,7 @@ fn zone_active_apres_amorce_noire() {
     let vf = "testsrc2=s=1920x1080:r=25:d=1,drawbox=x=0:y=0:w=iw:h=100:color=0x1c1c1c:t=fill,drawbox=x=0:y=960:w=iw:h=120:color=black:t=fill,format=yuv420p,lutyuv=y='if(between(val,26,30),28,val)',fade=in:st=0:d=0.4:color=black";
     let f = make(&t, &dir, "am.mkv", &["-f", "lavfi", "-i", vf, "-c:v", "ffv1", "-color_range", "tv"]);
     let m = inspecto_core::probe::probe(&t, &f).unwrap();
-    let st = inspecto_core::stats::measure(&t, &f, &m.container, &m.video[0], None, &Control::new(), &inspecto_core::control::Meter::new(1.0), false, false).unwrap();
+    let st = measure(&t, &f, &m.container, &m.video[0]);
     assert_eq!(st.len(), 25);
     assert!(st[0].crop.is_none(), "{:?}", st[0].crop);
     // Fin du fondu : barre du bas de 120 px, le bord sombre du haut compte comme image.
@@ -407,4 +416,97 @@ fn avertissements_du_logiciel_de_montage() {
     // Image normale (mire en mouvement) : rien.
     let f = make(&t, &dir, "mire.mkv", &["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2,format=yuv420p", "-c:v", "ffv1"]);
     assert!(warn(&run(&t, &f, &p)).is_empty());
+}
+
+/// Les mesures de niveau calculées par inspecto (0.10.0) sont celles du filtre `signalstats` de
+/// FFmpeg, image par image, sur des formats variés : 4:2:2 10 bits en 1080p (calcul en bandes),
+/// 4:2:0 8 bits, 4:4:4 avec alpha, RVB, 4:2:2 12 bits de taille impaire, JPEG plage pleine, 4:1:1.
+#[test]
+fn niveaux_identiques_a_signalstats() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    // Valeurs poussées hors plage, aplats (lignes répétées) et couleurs saturées.
+    let src = "testsrc2=s=1920x1080:r=25:d=0.4,noise=alls=12:allf=t,lutyuv=y='val*1.25-20':u='val*1.4-50',drawbox=x=0:y=600:w=iw:h=200:color=0x20e040:t=fill";
+    let cases: Vec<(&str, String, Vec<&str>)> = vec![
+        ("hq.mov", src.into(), vec!["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]),
+        ("h.mp4", src.replace("1920x1080", "1280x720"), vec!["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10"]),
+        ("a.mov", src.replace("1920x1080", "640x360"), vec!["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le"]),
+        ("rgb.mov", src.replace("1920x1080", "640x360"), vec!["-c:v", "png", "-pix_fmt", "rgb24"]),
+        ("p12.mkv", src.replace("1920x1080", "723x405"), vec!["-c:v", "ffv1", "-pix_fmt", "yuv422p12le"]),
+        ("j.avi", src.replace("1920x1080", "640x360"), vec!["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "2"]),
+        ("dv.mov", src.replace("1920x1080", "720x480").replace("r=25", "r=30000/1001"), vec!["-c:v", "dvvideo", "-pix_fmt", "yuv411p"]),
+        // 16 bits, chroma à 0 : écart de chroma maximal (somme des carrés au-delà de 2^31).
+        ("p16.mkv", format!("{},format=yuv444p16le,lutyuv=u=0:v=0", src.replace("1920x1080", "320x180")), vec!["-c:v", "ffv1", "-pix_fmt", "yuv444p16le"]),
+    ];
+    let mut tame = true;
+    for (name, vf, codec) in &cases {
+        let mut args = vec!["-f", "lavfi", "-i", vf.as_str()];
+        args.extend(codec.iter());
+        let f = make(&t, &dir, name, &args);
+        let m = inspecto_core::probe::probe(&t, &f).unwrap();
+        let v = &m.video[0];
+        let got = measure(&t, &f, &m.container, v);
+        let pre = inspecto_core::stats::measure_format(v).convert;
+        let meta = dir.0.join(format!("{name}.txt"));
+        let graph = format!("[0:{}]{pre}signalstats=stat=vrep+brng,metadata=mode=print:file='{}'[o]", v.index, meta.display());
+        let st = Command::new(&t.ffmpeg).args(["-v", "error", "-i"]).arg(&f).args(["-filter_complex", &graph, "-map", "[o]", "-f", "null", "-"]).status().unwrap();
+        assert!(st.success());
+        let txt = std::fs::read_to_string(&meta).unwrap();
+        let want = inspecto_core::stats::parse(txt.lines().map(String::from));
+        assert_eq!(got.len(), want.len(), "{name}");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            let a = (g.ymin, g.ylow, g.yavg, g.yhigh, g.ymax, g.satavg, g.sathigh, g.satmax, g.brng, g.vrep);
+            let b = (w.ymin, w.ylow, w.yavg, w.yhigh, w.ymax, w.satavg, w.sathigh, w.satmax, w.brng, w.vrep);
+            assert_eq!(a, b, "{name} frame {i}");
+        }
+        tame &= !(want.iter().any(|w| w.brng > 0.0) && want.iter().any(|w| w.vrep > 0.0));
+    }
+    assert!(!tame, "test values too tame: no out-of-range pixel or repeated line anywhere");
+}
+
+/// La luminance livrée aux détecteurs, calculée depuis le plan Y, est celle du `format=gray` de
+/// FFmpeg, image par image et dans l'ordre, sur des formats variés dont une source entrelacée.
+/// Seule exception voulue : une source étiquetée BT.709 sans primaires, pour laquelle FFmpeg passe
+/// par le RVB (identique sur une image sans couleur).
+#[test]
+fn luminance_comme_format_gray() {
+    let Some(t) = tools() else { return };
+    let dir = TempDir::new("it").unwrap();
+    let src = "testsrc2=s=1920x1080:r=25:d=0.2,noise=alls=12:allf=t,lutyuv=y='val*1.25-20'";
+    let cases: Vec<(&str, String, Vec<&str>)> = vec![
+        ("hq.mov", src.into(), vec!["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]),
+        ("h.mp4", src.replace("1920x1080", "1280x720"), vec!["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10"]),
+        ("a.mov", src.replace("1920x1080", "640x360"), vec!["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le"]),
+        ("p12.mkv", src.replace("1920x1080", "723x405"), vec!["-c:v", "ffv1", "-pix_fmt", "yuv422p12le"]),
+        ("j.avi", src.replace("1920x1080", "640x360"), vec!["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "2"]),
+        ("pc.mkv", src.replace("1920x1080", "640x360"), vec!["-c:v", "ffv1", "-pix_fmt", "yuv420p", "-color_range", "pc"]),
+        ("dv.mov", src.replace("1920x1080", "720x480").replace("r=25", "r=30000/1001"), vec!["-c:v", "dvvideo", "-pix_fmt", "yuv411p"]),
+        ("p16.mkv", src.replace("1920x1080", "320x180"), vec!["-c:v", "ffv1", "-pix_fmt", "yuv444p16le"]),
+        ("709.mov", src.replace("1920x1080", "1280x720"), vec!["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]),
+        ("i.mxf", src.replace("d=0.2", "d=0.4"), vec!["-c:v", "mpeg2video", "-pix_fmt", "yuv422p", "-flags", "+ilme+ildct", "-top", "1", "-colorspace", "bt709", "-b:v", "30M"]),
+        ("ig.mxf", format!("{src},hue=s=0"), vec!["-c:v", "mpeg2video", "-pix_fmt", "yuv422p", "-colorspace", "bt709", "-b:v", "30M"]),
+    ];
+    for (name, vf, codec) in &cases {
+        let mut args = vec!["-f", "lavfi", "-i", vf.as_str()];
+        args.extend(codec.iter());
+        let f = make(&t, &dir, name, &args);
+        let m = inspecto_core::probe::probe(&t, &f).unwrap();
+        let v = &m.video[0];
+        let mut got: Vec<u8> = Vec::new();
+        inspecto_core::frames::for_each_frame(&t, &f, &m.container, v, None, &Control::new(), |_, pic| got.extend_from_slice(pic.gray)).unwrap();
+        let out = Command::new(&t.ffmpeg).args(["-v", "error", "-i"]).arg(&f).args(["-map", &format!("0:{}", v.index), "-vf", "format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "-"]).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(got.len(), out.stdout.len(), "{name}");
+        let diff = got.iter().zip(&out.stdout).filter(|(a, b)| a != b).count();
+        let max = got.iter().zip(&out.stdout).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        eprintln!("{name}: {diff} / {} pixels differ, max {max}", got.len());
+        if name.starts_with("i") {
+            // Source étiquetée BT.709 sans primaires : FFmpeg passe par le RVB, la luminance
+            // dépend de la chroma (écart sur les couleurs saturées, voir `frames`). Sur une image
+            // sans couleur (`ig.mxf`), l'écart reste dans l'arrondi.
+            assert!(*name != "ig.mxf" || max <= 2, "{name}: max {max}");
+        } else {
+            assert_eq!(diff, 0, "{name}: {diff} pixels differ");
+        }
+    }
 }

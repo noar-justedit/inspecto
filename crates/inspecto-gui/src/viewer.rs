@@ -7,7 +7,54 @@ use crate::i18n::{t, Lang};
 use crate::{severity_style, tc_ctx, verdict_style, App};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Margin, PointerButton, Pos2, Rect, RichText, Sense, Vec2};
 use inspecto_core::analyze::FileReport;
+use inspecto_core::stats::BlackWhite;
 use inspecto_core::event::Event;
+
+/// Mise en évidence sur l'image du défaut sélectionné.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    /// Bords noirs : fractions de l'image (haut, bas, gauche, droite).
+    Borders([f32; 4]),
+    /// Noirs bouchés ou blancs brûlés : zébra sur les pixels au seuil de la détection.
+    Zebra(Level, BlackWhite),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Level {
+    Black,
+    White,
+}
+
+/// Le zébra en cache (numéro de l'image du lecteur, niveau) est celui de l'image affichée pour ce
+/// niveau. Le numéro est unique dans toute l'appli : le zébra d'un autre fichier, ou d'une autre
+/// image, ne correspond jamais ; avant la première image, le lecteur affiche 0, jamais attribué.
+pub fn zebra_matches(cache: Option<(u64, Level)>, shown: u64, level: Level) -> bool {
+    cache == Some((shown, level))
+}
+
+/// Zébra : rayures rouges sur les pixels dont la luminance Y (8 bits) est au noir ou au blanc selon
+/// la règle de la détection (`BlackWhite`). L'image du lecteur est réduite à sa taille
+/// d'affichage : c'est un repère visuel, pas la mesure elle-même.
+pub fn zebra_image(luma: &[u8], [w, h]: [usize; 2], level: Level, bw: BlackWhite) -> egui::ColorImage {
+    let red = egui::Color32::from_rgba_unmultiplied(0xf2, 0x55, 0x5a, 230);
+    let mut out = egui::ColorImage::new([w, h], vec![egui::Color32::TRANSPARENT; w * h]);
+    // Rayures diagonales, environ 240 sur la largeur : visibles quelle que soit la définition de
+    // l'image (l'arrêt sur image est décodé en pleine résolution, puis réduit à l'écran).
+    let stripe = (w / 240).max(2);
+    for (i, (y, o)) in luma.iter().zip(out.pixels.iter_mut()).enumerate() {
+        if (i % w + i / w) / stripe % 2 == 1 {
+            continue;
+        }
+        let hit = match level {
+            Level::Black => bw.at_black(*y as f64),
+            Level::White => bw.at_white(*y as f64),
+        };
+        if hit {
+            *o = red;
+        }
+    }
+    out
+}
 
 /// Zoom et position de l'image dans l'aperçu. `zoom` = 1 : l'image tient dans le cadre.
 pub struct View {
@@ -102,7 +149,8 @@ impl App {
         let pw = w - if meters_w > 0.0 { meters_w + 8.0 } else { 0.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            self.preview(ui, Vec2::new(pw, ph), aspect);
+            let mark = self.highlight(r, frame);
+            self.preview(ui, Vec2::new(pw, ph), aspect, mark);
             if tracks > 0 {
                 self.meters(ui, r, Vec2::new(meters_w, ph), tracks.min(MAX_METERS));
             }
@@ -126,7 +174,29 @@ impl App {
         }
     }
 
-    fn preview(&mut self, ui: &mut egui::Ui, size: Vec2, aspect: f32) {
+    /// Mise en évidence du défaut sélectionné, si l'image affichée est dans le défaut : zone des
+    /// bords noirs, ou zébra des noirs bouchés et des blancs brûlés.
+    fn highlight(&self, r: &FileReport, frame: i64) -> Option<Mark> {
+        use inspecto_core::stats::{CLIPPED_HIGHLIGHTS, CRUSHED_BLACKS};
+        let e = self.selected_event.and_then(|i| r.events.get(i))?;
+        let inside = if e.occurrences.is_empty() { (e.start_frame..=e.end_frame).contains(&frame) } else { e.occurrences.iter().any(|(a, b)| (*a..=*b).contains(&frame)) };
+        if !inside {
+            return None;
+        }
+        let v = r.media.as_ref()?.main_video()?;
+        if let Some(area) = e.area {
+            let (w, h) = (v.width.max(1) as f32, v.height.max(1) as f32);
+            return Some(Mark::Borders([area[0] as f32 / h, area[1] as f32 / h, area[2] as f32 / w, area[3] as f32 / w]));
+        }
+        let level = match e.label.as_str() {
+            CRUSHED_BLACKS => Level::Black,
+            CLIPPED_HIGHLIGHTS => Level::White,
+            _ => return None,
+        };
+        Some(Mark::Zebra(level, BlackWhite::of(v)))
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui, size: Vec2, aspect: f32, mark: Option<Mark>) {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(11), egui::Color32::BLACK);
@@ -169,6 +239,51 @@ impl App {
             painter.text(rect.center(), Align2::CENTER_CENTER, t(self.lang, "No picture at this position"), FontId::proportional(13.0), TEXT3);
         } else if let Some(tex) = p.texture() {
             painter.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+            let on = (ui.input(|i| i.time) * 2.0).fract() < 0.5;
+            // Noirs bouchés, blancs brûlés : zébra clignotant sur les pixels concernés.
+            if let Some(Mark::Zebra(level, th)) = mark {
+                let stale = !zebra_matches(self.zebra.as_ref().map(|(n, l, _)| (*n, *l)), p.shown, level);
+                if stale {
+                    if let Some((luma, size)) = p.luma() {
+                        let z = zebra_image(luma, size, level, th);
+                        match &mut self.zebra {
+                            Some((n, l, tex)) => {
+                                tex.set(z, egui::TextureOptions::NEAREST);
+                                (*n, *l) = (p.shown, level);
+                            }
+                            None => self.zebra = Some((p.shown, level, ui.ctx().load_texture("zebra", z, egui::TextureOptions::NEAREST))),
+                        }
+                    }
+                }
+                if on {
+                    // Seulement le zébra calculé sur l'image affichée.
+                    if let Some((_, _, tex)) = self.zebra.as_ref().filter(|(n, l, _)| zebra_matches(Some((*n, *l)), p.shown, level)) {
+                        painter.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+                    }
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            // Bords noirs signalés : la zone clignote, noir puis rouge, pour être vue d'un coup d'œil.
+            if let Some(Mark::Borders([t, b, l, rr])) = mark {
+                if on {
+                    let red = egui::Color32::from_rgba_unmultiplied(0xf2, 0x55, 0x5a, 200);
+                    // Au moins 3 points à l'écran : un bord de quelques pixels resterait invisible
+                    // une fois l'image réduite à la taille de la fenêtre.
+                    let (iw, ih) = (img.width(), img.height());
+                    let size = |f: f32, full: f32| if f > 0.0 { (f * full).max(3.0) } else { 0.0 };
+                    for z in [
+                        Rect::from_min_max(img.min, Pos2::new(img.right(), img.top() + size(t, ih))),
+                        Rect::from_min_max(Pos2::new(img.left(), img.bottom() - size(b, ih)), img.max),
+                        Rect::from_min_max(img.min, Pos2::new(img.left() + size(l, iw), img.bottom())),
+                        Rect::from_min_max(Pos2::new(img.right() - size(rr, iw), img.top()), img.max),
+                    ] {
+                        if z.width() > 0.0 && z.height() > 0.0 {
+                            painter.rect_filled(z, CornerRadius::ZERO, red);
+                        }
+                    }
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
         }
         if resp.clicked_by(PointerButton::Primary) {
             p.toggle();
@@ -508,5 +623,33 @@ impl RateDisplay for inspecto_core::probe::VideoStream {
         } else {
             format!("{r:.3}").trim_end_matches('0').to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zebra_d_une_autre_image_jamais_affiche() {
+        // Zébra calculé sur l'image 41 (noirs) : bon pour cette image et ce niveau seulement.
+        let cache = Some((41, Level::Black));
+        assert!(zebra_matches(cache, 41, Level::Black));
+        assert!(!zebra_matches(cache, 41, Level::White));
+        // Image suivante, ou premier affichage d'un autre fichier (numéro différent).
+        assert!(!zebra_matches(cache, 42, Level::Black));
+        // Lecteur neuf, pas encore d'image (numéro 0).
+        assert!(!zebra_matches(cache, 0, Level::Black));
+        assert!(!zebra_matches(None, 41, Level::Black));
+    }
+
+    #[test]
+    fn zebra_au_seuil() {
+        // Une ligne de 8 pixels, rayures de 2 : pixels 0, 1, 4, 5 peints s'ils sont au seuil.
+        let luma = [16, 17, 18, 16, 16, 234, 235, 16];
+        let t = BlackWhite { black: 16.0, white: 235.0 };
+        let red = |img: &egui::ColorImage| img.pixels.iter().map(|p| p.a() > 0).collect::<Vec<_>>();
+        assert_eq!(red(&zebra_image(&luma, [8, 1], Level::Black, t)), [true, true, false, false, true, false, false, false]);
+        assert_eq!(red(&zebra_image(&luma, [8, 1], Level::White, t)), [false, false, false, false, false, true, false, false]);
     }
 }

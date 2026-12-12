@@ -23,7 +23,7 @@ use crate::timecode::TcBase;
 
 /// Largeur de l'image de décision.
 pub const MAIN_W: usize = 256;
-/// Image réduite historique (plans, motifs, noir).
+/// Image réduite de 64 × 36 (plans, pics de mouvement, noir).
 pub const SMALL_W: usize = 64;
 pub const SMALL_H: usize = 36;
 const TILE: usize = 6;
@@ -141,24 +141,6 @@ impl TemporalAnalyzer {
         }
     }
 
-    /// Analyseur rempli à partir de mesures déjà faites (paires 256 px, écarts 64 × 36, luminance
-    /// par image) : sert à rejouer les fichiers de mesures de Manuel pour la validation.
-    pub fn from_measures(pairs: Vec<Pair>, legacy: Vec<f64>, luma: Vec<f64>) -> Self {
-        let mut a = TemporalAnalyzer::new(MAIN_W, 144, 1.0);
-        a.frames = luma.into_iter().map(|l| Small { luma: l, uni: Uniform::default() }).collect();
-        a.pairs = pairs;
-        a.legacy = legacy;
-        a
-    }
-
-    /// Ajoute les mesures d'uniformité de chaque image (fichier `_insertions.csv` de Manuel).
-    pub fn with_uniform(mut self, uni: Vec<Uniform>) -> Self {
-        for (f, u) in self.frames.iter_mut().zip(uni) {
-            f.uni = u;
-        }
-        self
-    }
-
     /// Ajoute une image en gris 8 bits, pleine résolution.
     pub fn push(&mut self, luma: &[u8]) {
         let mut main = std::mem::take(&mut self.main);
@@ -188,16 +170,6 @@ impl TemporalAnalyzer {
         usize::try_from(f).ok().and_then(|i| self.frames.get(i)).map(|x| x.luma)
     }
 
-    /// Mesures d'uniformité par image (image de 256 px).
-    pub fn uniform(&self) -> Vec<Uniform> {
-        self.frames.iter().map(|f| f.uni).collect()
-    }
-
-    /// Mesures par paire, pour le réglage des seuils : (image, écart moyen, pire case, part
-    /// changée, écart 64 × 36, luma).
-    pub fn dump(&self) -> Vec<(i64, f64, f64, f64, f64, f64)> {
-        self.pairs.iter().zip(&self.legacy).enumerate().map(|(i, (p, l))| (i as i64 + 1, p.mad, p.local, p.changed, *l, self.frames[i + 1].luma)).collect()
-    }
 }
 
 /// Mesures d'une paire sur l'image de 256 px : écart moyen, pire case de 6 × 6 (les cases de
@@ -614,8 +586,6 @@ pub fn decide(m: &mut [Pair], shots: &[(i64, i64)], fps: i64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhaseKind {
     Poster,
-    PosterShort,
-    PosterWeak,
     Drop,
 }
 
@@ -737,130 +707,99 @@ fn scan_drops(lm: &[f64], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
     all
 }
 
-/// Posterisation (« sample and hold ») : une phase de mouvement, puis des phases basses.
-/// Fenêtres de `window` cycles ; `strong` : variante courte (4 cycles) plus exigeante.
-fn scan_poster(lm: &[f64], shots: &[(i64, i64)], window: i64, strong: bool) -> Vec<PhaseSector> {
+/// Posterisation à plusieurs phases basses (script 11.7, `ValidateMultiPhase`), sur les mêmes
+/// paires de 256 px que la décision : chaque phase basse passe déjà les trois limites de base ; la
+/// phase de mouvement dépasse leurs maxima global (× 1,10) et local (pire case > 1,50 et × 2).
+/// Au moins 6 cycles complets consécutifs, période de 3 à 2 × FPS, dans un plan. Secteurs sans
+/// chevauchement (les plus longs d'abord) ; leurs phases basses incertaines deviennent des
+/// répétitions.
+pub fn validate_multiphase(m: &mut [Pair], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
     let mut all = Vec::new();
     for &(s, e) in shots {
-        let (lo, hi) = (s + 1, e);
-        let mut shot: Vec<PhaseSector> = Vec::new();
-        for p in 2..=12i64 {
-            if hi - lo + 1 < window * p {
-                continue;
+        let (lo, hi) = (s as usize, (e as usize).min(m.len()));
+        if hi <= lo {
+            continue;
+        }
+        let n = hi - lo;
+        let max_period = (2 * fps.max(0) as usize).min(n / 6);
+        // lengths[i] : candidates consécutives à partir de la paire lo + i.
+        let mut lengths = vec![0usize; n];
+        for i in (0..n).rev() {
+            if m[lo + i].candidate {
+                lengths[i] = 1 + if i + 1 < n { lengths[i + 1] } else { 0 };
             }
-            for phase in 0..p {
-                let a = lo + (phase - lo % p + p) % p;
-                let count = (hi - a + 1) / p;
-                if count < window {
+        }
+        let mut found: Vec<PhaseSector> = Vec::new();
+        for p in 3..=max_period {
+            let mut good = vec![false; n];
+            for i in 0..=n - p {
+                let peak = m[lo + i];
+                if peak.cut || peak.local <= 1.50 || lengths[i + 1] < p - 1 {
                     continue;
                 }
-                let v: Vec<Vec<f64>> = (0..p).map(|j| (0..count).map(|c| lm[(a + c * p + j - 1) as usize]).collect()).collect();
-                let good: Vec<bool> = (0..count as usize)
-                    .map(|c| {
-                        let max_low = (1..p as usize).map(|j| v[j][c]).fold(0.0, f64::max);
-                        v[0][c] >= 0.25 && v[0][c] >= if strong { 3.0 } else { 2.0 } * max_low.max(0.015)
-                    })
-                    .collect();
-                let mut prev: Option<usize> = None;
-                for i in 0..=(count - window) as usize {
-                    let hits: Vec<usize> = (0..window as usize).filter(|&c| good[i + c]).collect();
-                    if hits.len() < if strong { window as usize } else { 5 } {
+                let (mut mg, mut ml) = (0.0f64, 0.0f64);
+                for j in 1..p {
+                    mg = mg.max(m[lo + i + j].mad);
+                    ml = ml.max(m[lo + i + j].local);
+                }
+                good[i] = peak.mad >= 1.10 * mg && peak.local >= 2.0 * ml;
+            }
+            for ph in 0..p {
+                let mut j = ph;
+                while j < n {
+                    if !good[j] {
+                        j += p;
                         continue;
                     }
-                    let win = i..i + window as usize;
-                    let high = median(&v[0][win.clone()]);
-                    let max_low = (1..p as usize).map(|j| median(&v[j][win.clone()])).fold(0.0, f64::max);
-                    if high < 0.25 || high < if strong { 4.0 } else { 2.8 } * max_low.max(0.015) {
+                    let first = j;
+                    while j < n && good[j] {
+                        j += p;
+                    }
+                    let count = (j - first) / p;
+                    if count < 6 {
                         continue;
                     }
-                    let (first, last) = (hits[0] as i64, *hits.last().unwrap() as i64);
-                    let start = a + (i as i64 + first) * p - 1;
-                    let end = a + (i as i64 + last + 1) * p - 1;
-                    let support = hits.len() as f64 / window as f64;
-                    match prev {
-                        Some(k) if start <= shot[k].end + 1 => {
-                            let x = &mut shot[k];
-                            x.end = x.end.max(end);
-                            x.score = x.score.min(support);
-                            x.support = x.support.min(support);
-                            x.cycles = (x.end - x.start) / p;
-                        }
-                        _ => {
-                            let kind = if strong { PhaseKind::PosterShort } else { PhaseKind::Poster };
-                            shot.push(PhaseSector { start, end, period: p, phase, cycles: last - first + 1, score: support, support, high, low: max_low, kind });
-                            prev = Some(shot.len() - 1);
-                        }
-                    }
+                    let last = first + count * p - 1;
+                    let highs: Vec<f64> = (first..=last).step_by(p).map(|k| m[lo + k].mad).collect();
+                    let lows: Vec<f64> = (first..=last).step_by(p).map(|k| (1..p).map(|u| m[lo + k + u].mad).fold(0.0, f64::max)).collect();
+                    let start = (lo + first) as i64;
+                    found.push(PhaseSector {
+                        start,
+                        end: (lo + last + 1) as i64,
+                        period: p as i64,
+                        phase: (start + 1) % p as i64,
+                        cycles: count as i64,
+                        score: 1.0,
+                        support: 1.0,
+                        high: median(&highs),
+                        low: median(&lows),
+                        kind: PhaseKind::Poster,
+                    });
                 }
             }
         }
-        all.extend(keep_best(shot));
+        found.sort_by(|x, y| (y.end - y.start).cmp(&(x.end - x.start)).then(x.period.cmp(&y.period)).then(x.start.cmp(&y.start)));
+        let mut keep: Vec<PhaseSector> = Vec::new();
+        for sector in found {
+            if keep.iter().any(|o| sector.start < o.end && o.start < sector.end) {
+                continue;
+            }
+            for f in sector.start + 1..=sector.end {
+                if f % sector.period == sector.phase {
+                    continue;
+                }
+                let low = &mut m[(f - 1) as usize];
+                assert!(low.candidate && !low.cut, "multiphase ledger invariant");
+                if low.status == Status::Uncertain {
+                    low.status = Status::RepeatPeriodic;
+                }
+            }
+            keep.push(sector);
+        }
+        all.extend(keep);
     }
     all.sort_by_key(|x| x.start);
     all
-}
-
-/// Motif long, cohérent et de faible amplitude, seulement dans un plan sans autre secteur.
-fn scan_weak_poster(lm: &[f64], shots: &[(i64, i64)], primary: &[PhaseSector]) -> Vec<PhaseSector> {
-    let mut out = Vec::new();
-    for &(s, e) in shots {
-        let (lo, hi) = (s + 1, e);
-        if primary.iter().any(|o| o.start <= hi && o.end >= lo - 1) {
-            continue;
-        }
-        let mut best: Option<PhaseSector> = None;
-        for p in 2..=12i64 {
-            for shift in 0..p {
-                let a = lo + shift;
-                let count = (hi - a + 1) / p;
-                if count < 10 {
-                    continue;
-                }
-                let v: Vec<Vec<f64>> = (0..p).map(|j| (0..count).map(|c| lm[(a + c * p + j - 1) as usize]).collect()).collect();
-                let med: Vec<f64> = v.iter().map(|x| median(x)).collect();
-                let mut peak = 0usize;
-                for j in 1..p as usize {
-                    if med[j] > med[peak] {
-                        peak = j;
-                    }
-                }
-                let low = (0..p as usize).filter(|&j| j != peak).map(|j| med[j]).fold(0.0, f64::max);
-                if low > 0.35 || med[peak] < 1.10 * low.max(0.015) {
-                    continue;
-                }
-                let hits = (0..count as usize).filter(|&c| (0..p as usize).all(|j| j == peak || v[peak][c] > v[j][c])).count();
-                let support = hits as f64 / count as f64;
-                if support < 0.90 {
-                    continue;
-                }
-                let x = PhaseSector { start: a - 1, end: a + count * p - 1, period: p, phase: (a + peak as i64) % p, cycles: count, score: support * (count * p) as f64, support, high: med[peak], low, kind: PhaseKind::PosterWeak };
-                if best.is_none_or(|b| x.score > b.score || (x.score == b.score && p < b.period)) {
-                    best = Some(x);
-                }
-            }
-        }
-        out.extend(best);
-    }
-    out
-}
-
-/// Motifs périodiques de tout le fichier (script 11.4, `RecognizePatterns`).
-pub fn recognize_patterns(lm: &[f64], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
-    let primary = scan_poster(lm, shots, 6, false);
-    let mut result = primary.clone();
-    // Récupération courte (4 cycles forts) seulement dans les plans sans secteur.
-    for &(s, e) in shots {
-        if primary.iter().any(|x| x.start <= e && x.end >= s) {
-            continue;
-        }
-        result.extend(scan_poster(lm, &[(s, e)], 4, true));
-    }
-    result.sort_by_key(|x| x.start);
-    let weak = scan_weak_poster(lm, shots, &result);
-    result.extend(weak);
-    result.extend(scan_drops(lm, shots, fps));
-    result.sort_by_key(|x| x.start);
-    result
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -922,255 +861,644 @@ pub fn validate_blocks(m: &mut [Pair], shots: &[(i64, i64)], phases: &[PhaseSect
     }
 }
 
-/// Décision complète sur des mesures déjà faites : plans, paires, motifs, blocs. Utilisée par
-/// l'analyse et pour rejouer les mesures de Manuel (validation hors film).
+/// Décision complète sur des mesures déjà faites (script 11.11) : décision de base,
+/// posterisation à plusieurs phases, pics de mouvement, blocs. Utilisée par l'analyse et pour
+/// rejouer les mesures de Manuel (validation hors film).
 pub fn classify(pairs: &mut [Pair], legacy: &[f64], shots: &[(i64, i64)], fps: i64) -> Vec<PhaseSector> {
     decide(pairs, shots, fps);
-    let phases = recognize_patterns(legacy, shots, fps);
-    validate_blocks(pairs, shots, &phases);
+    let mut phases = validate_multiphase(pairs, shots, fps);
+    let poster = phases.clone();
+    phases.extend(scan_drops(legacy, shots, fps));
+    validate_blocks(pairs, shots, &poster);
     phases
 }
 
 // ---------------------------------------------------------------------------------------------
-// Marqueurs
+// Marqueurs (script 11.11 : `Build-Events-PerShot`, `Get-Review118`, classes `Review118` et
+// `Fade1111`). Présentation seulement : aucune décision de paire n'y change.
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
-    Repeat,
-    Hold,
-    Cadence,
-    Poster,
-    Drop,
-    Complex,
-    /// Insertion d'image unie (noir, blanc, autre ton).
-    Insert,
+/// Cadence en fraction exacte (24000/1001 pour 23,976).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    pub num: i64,
+    pub den: i64,
 }
 
-impl Kind {
-    fn temporal(self) -> bool {
-        matches!(self, Kind::Repeat | Kind::Hold | Kind::Cadence)
+impl Rate {
+    /// Cadence d'un fichier : 23,976, 29,97 et 59,94 en fraction exacte, les autres arrondies à
+    /// l'entier (le script n'accepte que ces cadences).
+    pub fn of(fps: f64) -> Rate {
+        for (n, d) in [(24000, 1001), (30000, 1001), (60000, 1001)] {
+            if (fps - n as f64 / d as f64).abs() < 1e-3 {
+                return Rate { num: n, den: d };
+            }
+        }
+        Rate { num: fps.round().max(1.0) as i64, den: 1 }
+    }
+
+    pub fn actual(self) -> f64 {
+        self.num as f64 / self.den as f64
     }
 }
 
+/// Repère final, comme une ligne du fichier `_markers.txt` du script : `end` exclusif, genre du
+/// script (`hold`, `repeat`, `cadence`, `complex`, `poster`, `drop`, `black`, `white`, `solid`),
+/// texte du script (première ligne = libellé).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinalMarker {
+    pub start: i64,
+    pub end: i64,
+    pub kind: &'static str,
+    pub detail: String,
+    /// Suites de copies observées (première, dernière image) regroupées dans ce repère.
+    pub runs: Vec<(i64, i64)>,
+}
+
+/// Repère de travail.
 #[derive(Clone, Debug)]
-struct Marker {
-    kind: Kind,
+struct Mk {
     start: i64,
+    /// Exclusif.
     end: i64,
-    /// Copies observées (première, dernière image).
-    runs: Vec<(i64, i64)>,
-    interval: Option<i64>,
-    label: String,
+    kind: &'static str,
     detail: String,
-    /// Paire isolée : médiane et nombre des voisines, rapport à la médiane.
+    /// Suite de copies d'un événement individuel : (première, dernière image, plan).
+    run: Option<(i64, i64, usize)>,
+    /// Paire isolée : médiane des voisines, nombre de voisines, rapport à la médiane.
     rel: Option<(f64, usize, f64)>,
-    /// Ton de l'insertion (repère `Insert`).
-    tone: Option<Tone>,
+    runs: Vec<(i64, i64)>,
 }
 
-impl Marker {
-    fn new(kind: Kind, start: i64, end: i64, label: impl Into<String>, detail: impl Into<String>) -> Self {
-        Marker { kind, start, end, runs: Vec::new(), interval: None, label: label.into(), detail: detail.into(), rel: None, tone: None }
+impl Mk {
+    fn new(start: i64, last: i64, kind: &'static str, detail: String) -> Mk {
+        Mk { start, end: last + 1, kind, detail, run: None, rel: None, runs: Vec::new() }
     }
 }
 
-/// Suite d'images répétées dans un plan.
-#[derive(Clone, Debug)]
-struct Run {
-    shot: usize,
-    start: i64,
-    end: i64,
-    /// Images identiques, source comprise.
-    total: i64,
+/// Nombre écrit comme `ToString("0.###")` de .NET Framework : 15 chiffres significatifs, puis
+/// arrondi au millième (moitié vers l'extérieur), zéros inutiles retirés.
+pub fn num3(x: f64) -> String {
+    let x: f64 = format!("{x:.14e}").parse().unwrap_or(x);
+    let r = (x * 1000.0).round() / 1000.0;
+    let s = format!("{r:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }
 
-#[derive(Clone, Debug)]
-struct Group {
-    shot: usize,
-    run_lens: Vec<i64>,
-    interval: i64,
-    pattern: String,
-    start: i64,
-    end: i64,
-    runs: Vec<Run>,
+/// `Math.Round(x, 3)` de .NET (au pair le plus proche).
+fn round3_even(x: f64) -> f64 {
+    let v = x * 1000.0;
+    let r = v.round();
+    let r = if (v - v.trunc()).abs() == 0.5 { 2.0 * (v / 2.0).round() } else { r };
+    r / 1000.0
 }
 
-fn cadence_pattern(run_len: i64, interval: i64, fps: i64) -> String {
-    if run_len == 2 {
-        if (interval - fps).abs() <= 1 {
-            "regular cadence around 1 second".into()
-        } else {
-            "regular cadence / possible retime".into()
+// --- Fondus au noir (classe `Fade1111`) ------------------------------------------------------
+
+/// Pente d'un fondu, lue depuis le noir vers l'extérieur sur au plus `window` images : montée
+/// d'au moins `min_rise`, au moins 2 pas montants (≥ 0,5), 60 % des pas nets montants, premier
+/// pas ≤ 55 % et plus grand pas ≤ 65 % de la montée, recul cumulé ≤ 15 %, aucun recul > 2 ni
+/// retour sous le départ moins 1.
+fn fade_flank(luma: &[f64], edge: usize, step: isize, window: usize, min_rise: f64) -> bool {
+    let baseline = luma[edge];
+    if !baseline.is_finite() {
+        return false;
+    }
+    let (mut previous, mut first, mut max_up, mut down) = (baseline, 0.0f64, 0.0f64, 0.0f64);
+    let (mut positive, mut negative) = (0usize, 0usize);
+    for k in 1..=window {
+        let i = edge as isize + step * k as isize;
+        if i < 0 || i >= luma.len() as isize {
+            return false;
         }
-    } else if run_len >= 3 {
-        "slow retime cadence".into()
-    } else {
-        "cadence pattern".into()
+        let current = luma[i as usize];
+        if !current.is_finite() {
+            return false;
+        }
+        let d = current - previous;
+        if k == 1 {
+            first = d;
+        }
+        if d >= 0.5 {
+            positive += 1;
+        }
+        if d <= -0.5 {
+            negative += 1;
+        }
+        max_up = max_up.max(d);
+        if d < 0.0 {
+            down -= d;
+        }
+        if d < -2.0 || current < baseline - 1.0 {
+            return false;
+        }
+        let rise = current - baseline;
+        if rise >= min_rise && k >= 2 && positive >= 2 && positive * 10 >= 6 * (positive + negative) && first <= 0.55 * rise && max_up <= 0.65 * rise && down <= 0.15 * rise {
+            return true;
+        }
+        previous = current;
     }
+    false
 }
 
-/// Cadences d'un plan : au moins 3 suites de même longueur à intervalle constant (± 1 image).
-fn cadence_groups(runs: &[Run], fps: i64, max_frames: i64) -> Vec<Group> {
-    let mut out = Vec::new();
-    let mut used = vec![false; runs.len()];
-    let mut lens: Vec<i64> = Vec::new();
-    for r in runs {
-        if !lens.contains(&r.total) {
-            lens.push(r.total);
-        }
+/// Noirs stricts de moins de `minimum` images entre deux fondus (`ShortBlack`) : pour chaque
+/// image, le début de son intervalle noir s'il est retenu.
+fn short_black(strict: &[bool], luma: &[f64], minimum: usize) -> Vec<Option<usize>> {
+    let n = strict.len();
+    let mut notes = vec![None; n];
+    if luma.len() != n || minimum < 4 {
+        return notes;
     }
-    for l in lens {
-        let list: Vec<usize> = (0..runs.len()).filter(|&k| runs[k].total == l).collect();
-        if list.len() < 3 {
+    let mut i = 0;
+    while i < n {
+        if !strict[i] {
+            i += 1;
             continue;
         }
-        for i in 0..list.len() - 2 {
-            if used[list[i]] {
+        let a = i;
+        while i < n && strict[i] {
+            i += 1;
+        }
+        if i - a >= minimum || a == 0 || i == n {
+            continue;
+        }
+        if !fade_flank(luma, a, -1, 2 * minimum, 8.0) || !fade_flank(luma, i - 1, 1, 2 * minimum, 8.0) {
+            continue;
+        }
+        for x in &mut notes[a..i] {
+            *x = Some(a);
+        }
+    }
+    notes
+}
+
+/// Mesures par image pour les fondus : noir strict, moyenne, case la plus claire, maximum,
+/// écart type.
+struct FadeData<'a> {
+    strict: &'a [bool],
+    luma: &'a [f64],
+    regional: &'a [f64],
+    max_y: &'a [i64],
+    std: &'a [f64],
+}
+
+impl FadeData<'_> {
+    fn near_edge(&self, i: usize) -> bool {
+        (0.0..=0.1).contains(&self.luma[i]) && (0..=32).contains(&self.max_y[i]) && (0.0..=0.5).contains(&self.std[i]) && (0.0..=2.0).contains(&self.regional[i])
+    }
+
+    fn either_flank(&self, edge: usize, step: isize, window: usize) -> bool {
+        fade_flank(self.luma, edge, step, window, 8.0) || fade_flank(self.regional, edge, step, window, 24.0)
+    }
+
+    /// Fondu de part et d'autre d'un arrêt qui contient un noyau de noir strict (`EventFade`) :
+    /// au plus 3 images presque noires à chaque bout, pente globale ou régionale (case 6 × 6)
+    /// des deux côtés.
+    fn event_fade(&self, source: i64, last: i64, minimum: usize) -> bool {
+        let n = self.strict.len() as i64;
+        if minimum < 4 || source < 0 || last >= n || last <= source {
+            return false;
+        }
+        let (source, last) = (source as usize, last as usize);
+        let mut core = source;
+        while core <= last && !self.strict[core] {
+            core += 1;
+        }
+        if core > last {
+            return false;
+        }
+        let (mut a, mut b) = (core, core);
+        while a > 0 && self.strict[a - 1] {
+            a -= 1;
+        }
+        while b + 1 < self.strict.len() && self.strict[b + 1] {
+            b += 1;
+        }
+        if a.saturating_sub(source) > 3 || last.saturating_sub(b) > 3 {
+            return false;
+        }
+        if (source..a).chain(b + 1..=last).any(|i| self.strict[i] || !self.near_edge(i)) {
+            return false;
+        }
+        let (a, b) = (a.min(source), b.max(last));
+        if a == 0 || b == self.strict.len() - 1 {
+            return false;
+        }
+        self.either_flank(a, -1, 2 * minimum) && self.either_flank(b, 1, 2 * minimum)
+    }
+}
+
+/// Intervalles de noir strict d'au moins `minimum` images (`SustainedBlack`).
+fn sustained_black(strict: &[bool], minimum: usize) -> Vec<bool> {
+    let mut mask = vec![false; strict.len()];
+    let mut i = 0;
+    while i < strict.len() {
+        if !strict[i] {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i < strict.len() && strict[i] {
+            i += 1;
+        }
+        if i - a >= minimum {
+            mask[a..i].fill(true);
+        }
+    }
+    mask
+}
+
+// --- Classement des suites de copies (classe `Review118`) ------------------------------------
+
+const RATES: [(i64, i64); 8] = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)];
+
+#[derive(Clone, Debug)]
+struct Pattern {
+    first: usize,
+    last: usize,
+    period: i64,
+    missing: i64,
+    seen: usize,
+    kind: &'static str,
+    label: &'static str,
+    description: String,
+    conversion: bool,
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.abs()
+}
+
+/// Conversion de cadence compatible : `r` images répétées sur `p` à `tn/td`.
+fn conversion(r: i64, p: i64, tn: i64, td: i64) -> Option<String> {
+    RATES.iter().find(|&&(sn, sd)| sn * td < tn * sd && (p - r) * tn * sd == p * sn * td).map(|&(sn, sd)| format!("{} -> {} fps", num3(sn as f64 / sd as f64), num3(tn as f64 / td as f64)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe(i: usize, j: usize, p: i64, r: i64, missing: i64, balanced: bool, tn: i64, td: i64) -> Pattern {
+    let mut x = Pattern { first: i, last: j, period: p, missing, seen: j - i + 1, kind: "cadence", label: "", description: String::new(), conversion: false };
+    let cycle = format!("Cycle: {p} frames; {r} repeated per cycle");
+    match if balanced { conversion(r, p, tn, td) } else { None } {
+        Some(cv) => {
+            x.conversion = true;
+            x.label = "FPS CONVERSION";
+            x.description = format!("Compatible with {cv}\n{cycle}");
+        }
+        None if balanced && p - r == 1 && r >= 2 => {
+            x.kind = "poster";
+            x.label = "POSTERIZATION";
+            x.description = format!("Estimated effective rate: {} fps", num3(tn as f64 / td as f64 / p as f64));
+        }
+        None if balanced => {
+            x.label = "RETIME";
+            x.description = format!("Compatible with {}% speed (same-rate source)\n{cycle}", num3(100.0 * (p - r) as f64 / p as f64));
+        }
+        None => {
+            x.label = "REGULAR REPEAT CADENCE";
+            x.description = format!("{cycle}\nCause not determined");
+        }
+    }
+    x
+}
+
+/// Le motif `a` est-il meilleur que `b` : va plus loin, moins d'occurrences manquantes, une
+/// conversion connue, période plus courte.
+fn better(a: &Option<Pattern>, b: &Option<Pattern>) -> bool {
+    match (a, b) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(a), Some(b)) => {
+            if a.last != b.last {
+                a.last > b.last
+            } else if a.missing != b.missing {
+                a.missing < b.missing
+            } else if a.conversion != b.conversion {
+                a.conversion
+            } else {
+                a.period < b.period
+            }
+        }
+    }
+}
+
+/// Calendrier rationnel de copies isolées (`FitSingleton`) : `r` copies sur `p` images. Une
+/// occurrence manquante n'est jamais inventée : elle est comptée.
+#[allow(clippy::too_many_arguments)]
+fn fit_singleton(a: &[i64], b: &[i64], i: usize, r: i64, p: i64, tn: i64, td: i64) -> Option<Pattern> {
+    if r <= 0 || r * 2 > p || a[i] != b[i] {
+        return None;
+    }
+    let g = gcd(r, p);
+    let (r, p) = (r / g, p / g);
+    let (mut low, mut high) = (0i64, r);
+    let (mut prev, mut direct, mut missing) = (0i64, 0i64, 0i64);
+    let (mut short_gap, mut long_gap) = (false, false);
+    let variable = p % r != 0;
+    let mut best = None;
+    for j in i + 1..a.len() {
+        if a[j] != b[j] {
+            break;
+        }
+        let delta = a[j] - a[i];
+        let k = (delta * r + p / 2) / p;
+        if k <= prev || k - prev > 3 {
+            break;
+        }
+        low = low.max(delta * r - k * p);
+        high = high.min((delta + 1) * r - k * p);
+        if low >= high {
+            break;
+        }
+        if k - prev == 1 {
+            direct += 1;
+            let gap = a[j] - a[j - 1];
+            if gap == p / r {
+                short_gap = true;
+            }
+            if gap == (p + r - 1) / r {
+                long_gap = true;
+            }
+        }
+        missing += k - prev - 1;
+        prev = k;
+        let observed = (j - i + 1) as i64;
+        if observed >= 3 && direct >= 2 && observed * 3 >= (k + 1) * 2 && (!variable || (observed >= 5 && direct >= 4 && short_gap && long_gap)) {
+            best = Some(describe(i, j, p, r, missing, true, tn, td));
+        }
+    }
+    best
+}
+
+/// Le cycle binaire de copies est-il compatible avec un échantillonnage à cadence constante
+/// (`Balanced`) ?
+fn balanced(a: &[i64], b: &[i64], i: usize, k: usize, p: i64, r: i64) -> bool {
+    let (mut lo, mut hi) = (0i64, p);
+    let (mut run, mut cum) = (0usize, 0i64);
+    for t in 0..p {
+        while run < k && a[i + run] - a[i] <= t && b[i + run] - a[i] < t {
+            run += 1;
+        }
+        if run < k && a[i + run] - a[i] <= t && b[i + run] - a[i] >= t {
+            cum += 1;
+        }
+        lo = lo.max(cum * p - (t + 1) * r);
+        hi = hi.min((cum + 1) * p - (t + 1) * r);
+        if lo >= hi {
+            return false;
+        }
+    }
+    cum == r
+}
+
+fn best_pattern(a: &[i64], b: &[i64], i: usize, tn: i64, td: i64) -> Option<Pattern> {
+    if i + 2 >= a.len() {
+        return None;
+    }
+    let mut best = None;
+    if a[i] == b[i] {
+        let mut tried = Vec::new();
+        let gap = a[i + 1] - a[i];
+        for d in 1..=3 {
+            if gap % d == 0 && gap / d >= 2 && gap / d <= 100 && !tried.contains(&(gap / d)) {
+                tried.push(gap / d);
+                let x = fit_singleton(a, b, i, 1, gap / d, tn, td);
+                if better(&x, &best) {
+                    best = x;
+                }
+            }
+        }
+        for &(sn, sd) in &RATES {
+            let p0 = tn * sd;
+            let r0 = p0 - sn * td;
+            if r0 <= 0 || 2 * r0 > p0 || p0 > i32::MAX as i64 {
                 continue;
             }
-            let base = runs[list[i + 1]].start - runs[list[i]].start;
-            if base <= 0 || base > max_frames {
+            let g = gcd(p0, r0);
+            let x = fit_singleton(a, b, i, r0 / g, p0 / g, tn, td);
+            if better(&x, &best) {
+                best = x;
+            }
+        }
+    }
+    // Cycles composés exacts (suites de longueurs variables) : deux cycles complets plus la
+    // première suite du suivant.
+    let mut k = 1;
+    while k <= 12 && i + 2 * k < a.len() {
+        let p = a[i + k] - a[i];
+        let r: i64 = (0..k).map(|u| b[i + u] - a[i + u] + 1).sum();
+        if (2..=100).contains(&p) && r > 0 && r < p && b[i + k - 1] < a[i] + p {
+            let mut j = i + k;
+            while j < a.len() {
+                let (q, u) = ((j - i) / k, (j - i) % k);
+                if a[j] - a[i] != q as i64 * p + a[i + u] - a[i] || b[j] - a[j] != b[i + u] - a[i + u] {
+                    break;
+                }
+                j += 1;
+            }
+            if j > i + 2 * k {
+                let mut x = describe(i, j - 1, p, r, 0, balanced(a, b, i, k, p, r), tn, td);
+                if x.kind != "poster" && k > 1 {
+                    let gaps: Vec<String> = (0..k).map(|u| (a[i + u + 1] - a[i + u]).to_string()).collect();
+                    let lens: Vec<String> = (0..k).map(|u| (b[i + u] - a[i + u] + 1).to_string()).collect();
+                    x.description += &format!("\nCyclic intervals: {} frames", gaps.join(", "));
+                    if r != k as i64 {
+                        x.description += &format!("\nRepeated frames per run: {}", lens.join(", "));
+                    }
+                }
+                let x = Some(x);
+                if better(&x, &best) {
+                    best = x;
+                }
+            }
+        }
+        k += 1;
+    }
+    best
+}
+
+/// Classe les suites de copies d'un plan (`Group`) : `a` et `b`, première et dernière copie de
+/// chaque suite, dans l'ordre.
+fn group_runs(a: &[i64], b: &[i64], tn: i64, td: i64) -> Vec<Pattern> {
+    let near = (tn as f64 / td as f64).ceil() as i64;
+    let mut result = Vec::new();
+    let mut i = 0;
+    let single = |first: usize, last: usize, kind, label| Pattern { first, last, period: 0, missing: 0, seen: last - first + 1, kind, label, description: String::new(), conversion: false };
+    while i < a.len() {
+        if let Some(x) = best_pattern(a, b, i, tn, td) {
+            i = x.last + 1;
+            result.push(x);
+            continue;
+        }
+        // De courtes suites non résolues peuvent partager un repère, sans jamais avaler un arrêt
+        // plus long ni le début d'une cadence reconnue.
+        let run_len = |j: usize| b[j] - a[j] + 1;
+        let mut j = i;
+        if run_len(i) <= 3 {
+            while j + 1 < a.len() && run_len(j + 1) <= 3 && a[j + 1] - b[j] <= near && best_pattern(a, b, j + 1, tn, td).is_none() {
+                j += 1;
+            }
+        }
+        if j - i >= 2 {
+            let mut x = single(i, j, "complex", "IRREGULAR CADENCE");
+            x.description = "Repeat pattern not resolved".into();
+            result.push(x);
+            i = j + 1;
+            continue;
+        }
+        let one = b[i] == a[i];
+        result.push(single(i, i, if one { "repeat" } else { "hold" }, if one { "REPEATED FRAME" } else { "FRAME HOLD" }));
+        i += 1;
+    }
+    result
+}
+
+// --- Repères (`Get-Temporal89Markers -Presentation118`, `Get-Review118`) ---------------------
+
+/// Deux copies isolées nettes à une seconde d'écart dans un plan court, sans place pour une
+/// troisième (`Get-Review89Base`) : cadence probable.
+fn near_second_pair(x: &Mk, y: &Mk, shot: (i64, i64), fps: i64) -> bool {
+    let period = y.start - x.start;
+    let strong = |m: &Mk| m.rel.is_some_and(|(med, cnt, ratio)| cnt >= 4 && med >= 0.06 && ratio <= 0.15);
+    x.kind == "repeat" && y.kind == "repeat" && x.end - x.start == 1 && y.end - y.start == 1 && [24, 25, 30].contains(&fps) && (period - fps).abs() <= 1 && x.start - period <= shot.0 && y.start + period > shot.1 && strong(x) && strong(y)
+}
+
+/// Secteurs de posterisation (avec les copies qu'ils expliquent) et pics de mouvement, puis les
+/// repères restants.
+fn phase_markers(original: Vec<Mk>, posters: &[PhaseSector], drops: &[PhaseSector], shots: &[(i64, i64)], fps: i64, real_fps: f64) -> Vec<Mk> {
+    struct G {
+        shot: usize,
+        period: i64,
+        phase: i64,
+        start: i64,
+        end: i64,
+        spans: Vec<PhaseSector>,
+    }
+    let mut groups: Vec<G> = Vec::new();
+    let mut sorted: Vec<PhaseSector> = posters.to_vec();
+    sorted.sort_by_key(|p| (p.start, p.end));
+    let mut si = 0;
+    for p in sorted {
+        while si < shots.len() && shots[si].1 < p.start {
+            si += 1;
+        }
+        if si >= shots.len() {
+            break;
+        }
+        match groups.last_mut() {
+            Some(g) if g.shot == si && g.period == p.period && p.start - g.end - 1 <= fps && g.phase == p.phase => {
+                g.end = p.end;
+                g.spans.push(p);
+            }
+            _ => groups.push(G { shot: si, period: p.period, phase: p.phase, start: p.start, end: p.end, spans: vec![p] }),
+        }
+    }
+    let mut used = vec![false; original.len()];
+    let mut result = Vec::new();
+    for g in &groups {
+        let shot = shots[g.shot];
+        let in_repeat_phase = |f: i64| g.spans.iter().any(|p| f > p.start && f <= p.end && f % p.period != p.phase);
+        let mut runs = Vec::new();
+        for (i, m) in original.iter().enumerate() {
+            if used[i] || !matches!(m.kind, "hold" | "repeat") || m.start < shot.0 || m.end - 1 > shot.1 {
                 continue;
             }
-            let mut cand = vec![list[i]];
-            for &k in &list[i + 1..] {
-                if used[k] {
-                    continue;
-                }
-                let iv = runs[k].start - runs[*cand.last().unwrap()].start;
-                if iv > max_frames {
-                    break;
-                }
-                if (iv - base).abs() <= 1 {
-                    cand.push(k);
-                } else if iv > base + 1 {
-                    break;
-                }
-            }
-            if cand.len() >= 3 {
-                cand.iter().for_each(|&k| used[k] = true);
-                let rs: Vec<Run> = cand.iter().map(|&k| runs[k].clone()).collect();
-                out.push(Group { shot: rs[0].shot, run_lens: vec![l], interval: base, pattern: cadence_pattern(l, base, fps), start: rs[0].start, end: rs.last().unwrap().end, runs: rs });
+            let (a, b) = m.run.map(|r| (r.0, r.1)).unwrap_or((m.start, m.end - 1));
+            if (a..=b).all(in_repeat_phase) {
+                used[i] = true;
+                runs.push((a, b));
             }
         }
+        let rate = round3_even(real_fps / g.period as f64);
+        let mut mk = Mk::new(g.start, g.end, "poster", format!("POSTERIZATION\nEstimated effective rate: {} fps", num3(rate)));
+        mk.runs = runs;
+        result.push(mk);
     }
-    out.sort_by_key(|g| g.start);
-    out
-}
-
-/// Arrondi au pair le plus proche (comme `Math.Round` de .NET dans le script).
-fn round_half_even(x: f64) -> i64 {
-    let r = x.round();
-    if (x - x.trunc()).abs() == 0.5 && (r as i64) % 2 != 0 {
-        (r - x.signum()) as i64
-    } else {
-        r as i64
-    }
-}
-
-fn join_groups(a: Group, b: Group, pattern: Option<String>) -> Group {
-    let mut runs: Vec<Run> = a.runs.into_iter().chain(b.runs).collect();
-    runs.sort_by_key(|r| r.start);
-    runs.dedup_by_key(|r| r.start);
-    let mut lens: Vec<i64> = runs.iter().map(|r| r.total).collect();
-    lens.sort();
-    lens.dedup();
-    Group { shot: a.shot, interval: round_half_even((a.interval + b.interval) as f64 / 2.0), pattern: pattern.unwrap_or(a.pattern), start: a.start.min(b.start), end: a.end.max(b.end), runs, run_lens: lens }
-}
-
-/// Groupes voisins du même plan, même motif et même longueur, intervalle ± 1, trou ≤ `max_gap`.
-fn merge_groups(mut groups: Vec<Group>, max_gap: i64) -> Vec<Group> {
-    groups.sort_by_key(|g| g.start);
-    let mut out: Vec<Group> = Vec::new();
-    for g in groups {
-        let join = out.last().is_some_and(|c| c.shot == g.shot && c.pattern == g.pattern && c.run_lens == g.run_lens && (c.interval - g.interval).abs() <= 1 && g.start - c.end <= max_gap);
-        if join {
-            let c = out.pop().unwrap();
-            out.push(join_groups(c, g, None));
-        } else {
-            out.push(g);
+    for p in drops {
+        let mut detail = format!("POSSIBLE DROPPED-FRAME CADENCE\nPeriod: {} frames", p.period);
+        let integer = (real_fps - 24.0).abs() < 1e-6;
+        if fps == 24 && p.period == 4 {
+            detail += if integer { "\nCompatible with 30 -> 24 fps" } else { "\nCompatible with 29.97 -> 23.976 fps" };
+        } else if fps == 24 && p.period == 24 && integer {
+            detail += "\nCompatible with 25 -> 24 fps";
+        } else if fps == 25 && p.period == 5 {
+            detail += "\nCompatible with 30 -> 25 fps";
         }
+        detail += "\nMotion-peak evidence; review visually.";
+        result.push(Mk::new(p.start, p.end, "drop", detail));
     }
-    out
+    result.extend(original.into_iter().zip(used).filter(|(_, u)| !u).map(|(m, _)| m));
+    result
 }
 
-/// Familles qui se chevauchent (± 2 images) dans un plan, intervalle ± 1 : une seule cadence.
-fn collapse_families(mut groups: Vec<Group>) -> Vec<Group> {
-    groups.sort_by_key(|g| (g.shot, g.start, g.interval));
-    let mut out: Vec<Group> = Vec::new();
-    for g in groups {
-        let join = out.last().is_some_and(|c| c.shot == g.shot && (c.interval - g.interval).abs() <= 1 && !(g.start > c.end + 2 || c.start > g.end + 2));
-        if join {
-            let c = out.pop().unwrap();
-            let mixed = c.run_lens != g.run_lens || c.run_lens.len() > 1;
-            let pattern = mixed.then(|| "mixed cadence / possible retime".to_string());
-            out.push(join_groups(c, g, pattern));
-        } else {
-            out.push(g);
+/// Repères d'un tronçon de plan (`Add-Review118Segment`).
+#[allow(clippy::too_many_arguments)]
+fn add_segment(items: &[Mk], out: &mut Vec<Mk>, shot: (i64, i64), fps: i64, rate: Rate, whole_shot: bool, tc: &dyn Fn(i64) -> String) {
+    if items.is_empty() {
+        return;
+    }
+    let a: Vec<i64> = items.iter().map(|m| m.start).collect();
+    let b: Vec<i64> = items.iter().map(|m| m.end - 1).collect();
+    if whole_shot && items.len() == 2 && near_second_pair(&items[0], &items[1], shot, fps) {
+        let mut mk = Mk::new(a[0], b[1], "cadence", format!("POSSIBLE REPEAT CADENCE\nObserved separation: {} frames\nOccurrences: 2\nObserved TCs: {}, {}", a[1] - a[0], tc(a[0]), tc(a[1])));
+        mk.runs = vec![(a[0], b[0]), (a[1], b[1])];
+        out.push(mk);
+        return;
+    }
+    for g in group_runs(&a, &b, rate.num, rate.den) {
+        let (start, end) = (a[g.first], b[g.last]);
+        let mut detail = g.label.to_string();
+        match g.kind {
+            "repeat" => detail += &format!("\nTC: {}", tc(start)),
+            "hold" => {
+                let extra = end - start + 1;
+                detail += &format!("\nIN: {}\nOUT: {}\nExtra repeated frames: {extra}\nHold duration including source: {} s", tc(start), tc(end), num3((extra + 1) as f64 / rate.actual()));
+            }
+            "poster" => detail += &format!("\n{}", g.description),
+            _ => {
+                detail += &format!("\n{}\nObserved repeat runs: {}", g.description, g.seen);
+                if g.missing > 0 {
+                    detail += &format!("\nUnobserved expected occurrences: {}", g.missing);
+                }
+                let gaps: Vec<i64> = (g.first + 1..=g.last).map(|j| a[j] - a[j - 1]).collect();
+                if !gaps.is_empty() {
+                    let dist = |v: &[i64]| {
+                        let mut u: Vec<i64> = v.to_vec();
+                        u.sort();
+                        u.dedup();
+                        u.iter().map(|x| format!("{x}f x{}", v.iter().filter(|y| *y == x).count())).collect::<Vec<_>>().join(", ")
+                    };
+                    if g.kind == "complex" {
+                        let lens: Vec<i64> = (g.first..=g.last).map(|j| b[j] - a[j] + 1).collect();
+                        detail += &format!("\nIntervals: {}\nRepeat lengths: {}", dist(&gaps), dist(&lens));
+                    } else {
+                        let mut u = gaps.clone();
+                        u.sort();
+                        u.dedup();
+                        detail += &format!("\nObserved intervals: {} frames", u.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "));
+                    }
+                }
+            }
         }
+        let mut mk = Mk::new(start, end, g.kind, detail);
+        if g.last > g.first {
+            mk.runs = (g.first..=g.last).map(|j| (a[j], b[j])).collect();
+        }
+        out.push(mk);
     }
-    out.sort_by_key(|g| g.start);
-    out
 }
 
-/// Résultat de l'analyse temporelle.
-pub struct TemporalResult {
-    pub events: Vec<Event>,
-    /// Plans détectés : (première image, dernière image).
-    pub shots: Vec<(i64, i64)>,
-    pub shot_count: usize,
-    pub median_mad: f64,
-}
-
-fn shot_of(shots: &[(i64, i64)], a: i64, b: i64) -> Option<usize> {
-    shots.iter().position(|s| a >= s.0 && b <= s.1)
-}
-
-pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64) -> TemporalResult {
-    let fps = base.fps.max(1) as i64;
-    let tc = |f: i64| base.format(start_tc + f);
-    let n = a.frame_count();
-    if n < 2 {
-        return TemporalResult { events: Vec::new(), shots: Vec::new(), shot_count: 0, median_mad: 0.0 };
-    }
-    let med = median(&a.legacy);
-    let shot_thr = 20.0f64.max(med * 12.0);
-    let shots = build_shots(&a.legacy, n, shot_thr);
-    let mut m = a.pairs.clone();
-    let phases = classify(&mut m, &a.legacy, &shots, fps);
-
-    // Insertions d'images unies (noir, blanc, autre ton), sur l'image de 256 px.
-    let uni: Vec<Uniform> = a.frames.iter().map(|x| x.uni).collect();
-    let mads: Vec<f64> = a.pairs.iter().map(|p| p.mad).collect();
-    let spatial: Vec<Marker> = insertions(&uni, &mads)
-        .0
-        .into_iter()
-        .map(|x| {
-            let label = match x.tone {
-                Tone::Black => "Black frame insertion",
-                Tone::White => "White frame insertion",
-                Tone::Solid => "Uniform-tone frame insertion (solid colour candidate)",
-            };
-            let detail = format!(
-                "{} frame(s), mean luma {:.1}, max {}; neighbours {:.1} / {:.1}; change in {:.1} / out {:.1} (reduced grey, colour not measured)",
-                x.end - x.start + 1,
-                x.avg,
-                x.max,
-                x.before,
-                x.after,
-                x.in_mad,
-                x.out_mad
-            );
-            let mut mk = Marker::new(Kind::Insert, x.start, x.end, label, detail);
-            mk.tone = Some(x.tone);
-            mk
-        })
-        .collect();
-
-    // Suites de répétitions par plan (une suite commence à la première copie : A-B-B-C, le
-    // second B).
-    let mut runs: Vec<Run> = Vec::new();
+/// Repères finaux du script 11.11 à partir des décisions de paires, des secteurs périodiques et
+/// des mesures d'uniformité. `fps` : base entière du TC ; `rate` : cadence exacte ; `tc` : écrit
+/// le TC d'une image.
+#[allow(clippy::too_many_arguments)]
+pub fn final_markers(m: &[Pair], uni: &[Uniform], shots: &[(i64, i64)], phases: &[PhaseSector], fps: i64, rate: Rate, tc: &dyn Fn(i64) -> String) -> Vec<FinalMarker> {
+    let actual = rate.actual();
+    // Événements individuels : suites de copies consécutives dans un plan (A-B-B-C : le second B).
+    let mut individual = Vec::new();
     for (k, &(s, e)) in shots.iter().enumerate() {
         let mut f = s + 1;
         while f <= e {
@@ -1182,289 +1510,171 @@ pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64) -> TemporalRes
             while f <= e && m[(f - 1) as usize].status.is_repeat() {
                 f += 1;
             }
-            runs.push(Run { shot: k, start: r0, end: f - 1, total: f - r0 + 1 });
+            let extra = f - r0;
+            let mut mk = Mk::new(r0, f - 1, if extra >= 2 { "hold" } else { "repeat" }, String::new());
+            mk.run = Some((r0, f - 1, k));
+            if extra == 1 {
+                let p = &m[(r0 - 1) as usize];
+                mk.rel = Some((p.context_median, p.context_count, if p.context_median > 0.0 { p.mad / p.context_median } else { f64::NAN }));
+            }
+            individual.push(mk);
         }
     }
-    let max_cad = 50.min(fps * 2);
-    let mut raw = Vec::new();
-    for k in 0..shots.len() {
-        let sr: Vec<Run> = runs.iter().filter(|r| r.shot == k).cloned().collect();
-        if sr.len() >= 3 {
-            raw.extend(cadence_groups(&sr, fps, max_cad));
+    // Insertions d'images unies.
+    let mads: Vec<f64> = m.iter().map(|p| p.mad).collect();
+    let spatial: Vec<Mk> = insertions(uni, &mads)
+        .0
+        .into_iter()
+        .map(|x| Mk::new(x.start, x.end, match x.tone { Tone::Black => "black", Tone::White => "white", Tone::Solid => "solid" }, String::new()))
+        .collect();
+    // Copies dans du noir : noir strict d'au moins une seconde, ou noir entre deux fondus.
+    let minimum = actual.ceil() as usize;
+    let strict: Vec<bool> = uni.iter().map(|u| u.black).collect();
+    let luma: Vec<f64> = uni.iter().map(|u| u.mean).collect();
+    let regional: Vec<f64> = uni.iter().map(|u| u.tile_hi).collect();
+    let max_y: Vec<i64> = uni.iter().map(|u| u.max as i64).collect();
+    let std: Vec<f64> = uni.iter().map(|u| u.sd).collect();
+    let fade = FadeData { strict: &strict, luma: &luma, regional: &regional, max_y: &max_y, std: &std };
+    let long_black = sustained_black(&strict, minimum);
+    let fade_black = short_black(&strict, &luma, minimum);
+    let n = strict.len() as i64;
+    let mut suppressed: Vec<(i64, i64)> = Vec::new();
+    let mut review = Vec::new();
+    for mk in individual {
+        let (source, last) = (mk.start - 1, mk.end - 1);
+        let inside = source >= 0 && last < n;
+        let all_black = inside && (source..=last).all(|f| long_black[f as usize]);
+        let short_fade = !all_black && inside && fade_black[source as usize].is_some() && (source..=last).all(|f| fade_black[f as usize] == fade_black[source as usize]);
+        if all_black || short_fade || fade.event_fade(source, last, minimum) {
+            suppressed.push((mk.start, mk.end));
+            continue;
         }
-    }
-    let groups = collapse_families(merge_groups(raw, (fps as f64 * 1.5) as i64));
-    let in_group = |r: &Run| groups.iter().any(|g| g.runs.iter().any(|x| x.start == r.start));
-
-    let mut review: Vec<Marker> = Vec::new();
-    for r in runs.iter().filter(|r| !in_group(r)) {
-        let extra = r.end - r.start + 1;
-        let maxd = (r.start..=r.end).map(|f| m[(f - 1) as usize].mad).fold(0.0, f64::max);
-        let mut mk = if extra >= 2 {
-            Marker::new(Kind::Hold, r.start, r.end, "Freeze / frame hold", format!("{extra} copies of the frame before ({} identical frames), max difference {maxd:.3}", extra + 1))
-        } else {
-            Marker::new(Kind::Repeat, r.start, r.end, "Repeated frame", format!("copy of the frame before, difference {maxd:.3}"))
-        };
-        mk.runs = vec![(r.start, r.end)];
-        if extra == 1 {
-            let p = &m[(r.start - 1) as usize];
-            mk.rel = Some((p.context_median, p.context_count, if p.context_median > 0.0 { p.mad / p.context_median } else { f64::NAN }));
+        if !spatial.iter().any(|p| p.start < mk.start && p.end >= mk.end) {
+            review.push(mk);
         }
-        review.push(mk);
-    }
-    for g in &groups {
-        let mut mk = Marker::new(Kind::Cadence, g.start, g.end, format!("Repeated-frame cadence: {}", g.pattern), format!("{} repeats, every ~{} frames ({})", g.runs.len(), g.interval, if g.runs.len() >= 4 { "confirmed" } else { "probable" }));
-        mk.runs = g.runs.iter().map(|r| (r.start, r.end)).collect();
-        mk.interval = Some(g.interval);
-        review.push(mk);
     }
     let posters: Vec<PhaseSector> = phases.iter().filter(|p| p.is_poster()).copied().collect();
     let drops: Vec<PhaseSector> = phases.iter().filter(|p| !p.is_poster()).copied().collect();
-    let base_markers = review_base(review.into_iter().chain(spatial).collect(), &shots, &phases, fps);
-    let markers = final_markers(base_markers, &posters, &drops, &shots, fps);
+    let initial = phase_markers(review.into_iter().chain(spatial).collect(), &posters, &drops, shots, fps, actual);
+    // Par plan, les copies sont classées par tronçons, sans regrouper à travers un autre repère
+    // ni un noir écarté.
+    let mut out: Vec<Mk> = Vec::new();
+    let mut by_shot: Vec<Vec<Mk>> = vec![Vec::new(); shots.len()];
+    let mut barriers: Vec<(i64, i64)> = suppressed;
+    for mk in initial {
+        match (mk.kind, mk.run) {
+            ("hold" | "repeat", Some(r)) => by_shot[r.2].push(mk),
+            _ => {
+                barriers.push((mk.start, mk.end));
+                out.push(mk);
+            }
+        }
+    }
+    for (k, mut items) in by_shot.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let shot = shots[k];
+        items.sort_by_key(|x| x.start);
+        let local: Vec<(i64, i64)> = barriers.iter().copied().filter(|b| b.0 <= shot.1 && b.1 > shot.0).collect();
+        let mut segment: Vec<Mk> = Vec::new();
+        for mk in &items {
+            if let Some(prev) = segment.last() {
+                if local.iter().any(|p| p.0 < mk.end && p.1 > prev.start) {
+                    add_segment(&segment, &mut out, shot, fps, rate, false, tc);
+                    segment.clear();
+                }
+            }
+            segment.push(mk.clone());
+        }
+        let whole = segment.len() == items.len() && local.is_empty();
+        add_segment(&segment, &mut out, shot, fps, rate, whole, tc);
+    }
+    for mk in &mut out {
+        let label = match mk.kind {
+            "black" => "BLACK FRAME INSERTION",
+            "white" => "WHITE FRAME INSERTION",
+            "solid" => "UNIFORM TONE INSERTION",
+            _ => continue,
+        };
+        mk.detail = format!("{label}\nIN: {}\nOUT: {}\nFrames: {}", tc(mk.start), tc(mk.end - 1), mk.end - mk.start);
+    }
+    out.sort_by(|x, y| (x.start, x.end, x.kind).cmp(&(y.start, y.end, y.kind)));
+    out.into_iter().map(|mk| FinalMarker { start: mk.start, end: mk.end, kind: mk.kind, detail: mk.detail, runs: mk.runs }).collect()
+}
 
-    let mut events: Vec<Event> = markers
+pub struct TemporalResult {
+    pub events: Vec<Event>,
+    /// Plans détectés : (première image, dernière image).
+    pub shots: Vec<(i64, i64)>,
+    pub shot_count: usize,
+    pub median_mad: f64,
+}
+
+/// Décision complète et repères d'un analyseur : plans, paires, motifs, blocs, repères.
+pub fn markers(a: &TemporalAnalyzer, fps: i64, rate: Rate, tc: &dyn Fn(i64) -> String) -> (Vec<FinalMarker>, Vec<(i64, i64)>, f64) {
+    let n = a.frame_count();
+    if n < 2 {
+        return (Vec::new(), Vec::new(), 0.0);
+    }
+    let med = median(&a.legacy);
+    let shots = build_shots(&a.legacy, n, 20.0f64.max(med * 12.0));
+    let mut m = a.pairs.clone();
+    let phases = classify(&mut m, &a.legacy, &shots, fps);
+    let uni: Vec<Uniform> = a.frames.iter().map(|x| x.uni).collect();
+    (final_markers(&m, &uni, &shots, &phases, fps, rate, tc), shots, med)
+}
+
+/// Libellé d'un repère pour la liste des défauts (le script écrit en majuscules).
+fn label_of(kind: &str, first: &str) -> String {
+    match (kind, first) {
+        ("hold", _) => "Frame hold".into(),
+        ("repeat", _) => "Repeated frame".into(),
+        ("complex", _) => "Irregular cadence".into(),
+        ("drop", _) => "Possible dropped-frame cadence".into(),
+        ("black", _) => "Black frame insertion".into(),
+        ("white", _) => "White frame insertion".into(),
+        ("solid", _) => "Uniform tone insertion".into(),
+        (_, "FPS CONVERSION") => "FPS conversion".into(),
+        (_, "RETIME") => "Retime".into(),
+        (_, "POSTERIZATION") => "Posterization".into(),
+        (_, "REGULAR REPEAT CADENCE") => "Regular repeat cadence".into(),
+        (_, "POSSIBLE REPEAT CADENCE") => "Possible repeat cadence".into(),
+        (_, other) => other.into(),
+    }
+}
+
+pub fn analyze(a: &TemporalAnalyzer, base: TcBase, start_tc: i64, rate: Rate) -> TemporalResult {
+    let fps = base.fps.max(1) as i64;
+    let tc = |f: i64| base.format(start_tc + f);
+    let (marks, shots, med) = markers(a, fps, rate, &tc);
+    let mut events: Vec<Event> = marks
         .into_iter()
         .map(|mk| {
             let (check, sev, exp) = match mk.kind {
-                Kind::Repeat | Kind::Complex => ("temporal.repeat", Severity::Warning, false),
-                Kind::Hold => ("temporal.hold", Severity::Warning, false),
-                Kind::Cadence | Kind::Poster => ("temporal.cadence", Severity::Warning, false),
-                Kind::Drop => ("temporal.dropped_cadence", Severity::Warning, true),
-                // Tous tons : avertissement à revoir à la main (Manuel, 8 déc. 2026 : seuils des tons
-                // autres que le noir gardés tels quels, à affiner plus tard si besoin).
-                Kind::Insert => ("temporal.single_frame", Severity::Warning, false),
+                "repeat" | "complex" => ("temporal.repeat", Severity::Warning, false),
+                "hold" => ("temporal.hold", Severity::Warning, false),
+                "cadence" | "poster" => ("temporal.cadence", Severity::Warning, false),
+                "drop" => ("temporal.dropped_cadence", Severity::Warning, true),
+                _ => ("temporal.single_frame", Severity::Warning, false),
             };
+            let mut lines = mk.detail.lines();
+            let label = label_of(mk.kind, lines.next().unwrap_or(""));
+            // Les TC de début et de fin sont déjà ceux du défaut.
+            let detail: Vec<&str> = lines.filter(|l| !l.starts_with("IN: ") && !l.starts_with("OUT: ") && !l.starts_with("TC: ")).collect();
             Event {
-                check: check.into(),
-                severity: sev,
                 start_frame: mk.start,
-                end_frame: mk.end,
+                end_frame: mk.end - 1,
                 tc_in: tc(mk.start),
-                tc_out: tc(mk.end),
-                label: mk.label,
-                detail: mk.detail,
+                tc_out: tc(mk.end - 1),
                 experimental: exp,
-                track: None,
-                channel: None,
-                thumbnail: None,
-                id: 0,
-                ignored: false,
                 occurrences: if mk.runs.len() > 1 { mk.runs } else { Vec::new() },
+                ..Event::whole(check, sev, label, detail.join("; "))
             }
         })
         .collect();
     events.sort_by_key(|e| e.start_frame);
     TemporalResult { events, shot_count: shots.len(), shots, median_mad: med }
-}
-
-/// Présentation (script 11.6, `Get-Review89Base`) : répétitions couvertes par une insertion
-/// (image source comprise) retirées ;
-/// deux répétitions nettes à une seconde d'écart dans un plan court = cadence ; une cadence
-/// régulière qui finit près d'un bord du plan s'étend jusqu'à lui (zone à revoir, pas de copie
-/// inventée).
-fn review_base(original: Vec<Marker>, shots: &[(i64, i64)], phases: &[PhaseSector], fps: i64) -> Vec<Marker> {
-    let blacks: Vec<(i64, i64)> = original.iter().filter(|m| m.kind == Kind::Insert).map(|m| (m.start, m.end)).collect();
-    let remaining = original.into_iter().filter(|m| !(matches!(m.kind, Kind::Hold | Kind::Repeat) && blacks.iter().any(|b| b.0 < m.start && b.1 >= m.end)));
-    let mut result = Vec::new();
-    let mut by_shot: Vec<Vec<Marker>> = vec![Vec::new(); shots.len()];
-    for m in remaining {
-        match shot_of(shots, m.start, m.end) {
-            Some(k) => by_shot[k].push(m),
-            None => result.push(m),
-        }
-    }
-    for (k, mut items) in by_shot.into_iter().enumerate() {
-        let shot = shots[k];
-        items.sort_by_key(|m| (m.start, m.end));
-        let other_phase: Vec<&PhaseSector> = phases.iter().filter(|p| p.start <= shot.1 && p.end >= shot.0).collect();
-        let temporal: Vec<&Marker> = items.iter().filter(|m| m.kind.temporal()).collect();
-        if temporal.len() == 2 && items.len() == 2 && other_phase.is_empty() {
-            let (x, y) = (temporal[0], temporal[1]);
-            let period = y.start - x.start;
-            let strong = |m: &Marker| m.rel.is_some_and(|(med, cnt, ratio)| cnt >= 4 && med >= 0.06 && ratio <= 0.15);
-            if x.kind == Kind::Repeat && y.kind == Kind::Repeat && x.end == x.start && y.end == y.start && [24, 25, 30].contains(&fps) && (period - fps).abs() <= 1 && x.start - period <= shot.0 && y.start + period > shot.1 && strong(x) && strong(y) {
-                let mut mk = Marker::new(Kind::Cadence, shot.0, shot.1, "Repeated-frame cadence: possible near-one-second repeat in a short shot", format!("two repeats only, {period} frames apart; no room for another in the shot"));
-                mk.runs = vec![(x.start, x.end), (y.start, y.end)];
-                mk.interval = Some(period);
-                result.push(mk);
-                continue;
-            }
-        }
-        for i in 0..items.len() {
-            let m = &items[i];
-            if m.kind != Kind::Cadence || m.interval.is_none() || m.runs.len() < 3 {
-                result.push(m.clone());
-                continue;
-            }
-            let gaps: Vec<i64> = m.runs.windows(2).map(|w| w[1].0 - w[0].0).collect();
-            let (min_gap, max_gap) = (*gaps.iter().min().unwrap(), *gaps.iter().max().unwrap());
-            if min_gap < 1 || max_gap - min_gap > 1 {
-                result.push(m.clone());
-                continue;
-            }
-            let (mut start, mut end) = (m.start, m.end);
-            if m.start - shot.0 <= max_gap {
-                let blocked = items.iter().enumerate().any(|(j, o)| j != i && o.start < m.start && o.end >= shot.0);
-                let phase_blocked = other_phase.iter().any(|p| p.start < m.start && p.end >= shot.0);
-                if !blocked && !phase_blocked {
-                    start = shot.0;
-                }
-            }
-            if shot.1 - m.end < max_gap {
-                let blocked = items.iter().enumerate().any(|(j, o)| j != i && o.start <= shot.1 && o.end > m.end);
-                let phase_blocked = other_phase.iter().any(|p| p.start <= shot.1 && p.end > m.end);
-                if !blocked && !phase_blocked {
-                    end = shot.1;
-                }
-            }
-            let mut mk = m.clone();
-            mk.start = start;
-            mk.end = end;
-            result.push(mk);
-        }
-    }
-    result
-}
-
-/// Marqueurs finaux (script 11.4, `Get-Temporal89Markers`) : secteurs de posterisation regroupés
-/// par plan (avec les répétitions qu'ils expliquent), images retirées, puis passages denses
-/// d'alertes temporelles regroupés en « motif complexe ».
-fn final_markers(original: Vec<Marker>, posters: &[PhaseSector], drops: &[PhaseSector], shots: &[(i64, i64)], fps: i64) -> Vec<Marker> {
-    struct PGroup {
-        shot: usize,
-        period: i64,
-        start: i64,
-        end: i64,
-        spans: Vec<PhaseSector>,
-    }
-    let mut used = vec![false; original.len()];
-    let mut result: Vec<Marker> = Vec::new();
-    // Groupes : même plan, même période, trou d'une seconde au plus.
-    let mut groups: Vec<PGroup> = Vec::new();
-    let mut sorted: Vec<PhaseSector> = posters.to_vec();
-    sorted.sort_by_key(|p| (p.start, p.end));
-    for p in sorted {
-        let Some(k) = shots.iter().position(|s| p.start >= s.0 && p.end <= s.1) else { continue };
-        match groups.last_mut() {
-            Some(g) if g.shot == k && g.period == p.period && p.start - g.end - 1 <= fps => {
-                g.end = p.end;
-                g.spans.push(p);
-            }
-            _ => groups.push(PGroup { shot: k, period: p.period, start: p.start, end: p.end, spans: vec![p] }),
-        }
-    }
-    for g in groups {
-        let shot = shots[g.shot];
-        let mut repeat_phase = std::collections::HashSet::new();
-        let mut covered = 0;
-        for p in &g.spans {
-            covered += p.end - p.start + 1;
-            for f in p.start + 1..=p.end {
-                if f % p.period != p.phase {
-                    repeat_phase.insert(f);
-                }
-            }
-        }
-        let mut members: Vec<(i64, i64)> = Vec::new();
-        for (i, m) in original.iter().enumerate() {
-            if used[i] || !m.kind.temporal() || m.start < shot.0 || m.end > shot.1 {
-                continue;
-            }
-            let frames: Vec<i64> = if m.runs.is_empty() { (m.start..=m.end).collect() } else { m.runs.iter().flat_map(|r| r.0..=r.1).collect() };
-            if !frames.is_empty() && frames.iter().all(|f| repeat_phase.contains(f)) {
-                used[i] = true;
-                members.extend(if m.runs.is_empty() { vec![(m.start, m.end)] } else { m.runs.clone() });
-            }
-        }
-        let rate = fps as f64 / g.period as f64;
-        let coverage = 100.0 * covered as f64 / (shot.1 - shot.0 + 1) as f64;
-        let (mut rs, mut re) = (g.start, g.end);
-        if coverage >= 80.0 {
-            if g.start - shot.0 < g.period {
-                let conflict = original.iter().enumerate().any(|(i, o)| !used[i] && o.start < g.start && o.end >= shot.0) || drops.iter().any(|d| d.start < g.start && d.end >= shot.0);
-                if !conflict {
-                    rs = shot.0;
-                }
-            }
-            if shot.1 - g.end < g.period {
-                let conflict = original.iter().enumerate().any(|(i, o)| !used[i] && o.start <= shot.1 && o.end > g.end) || drops.iter().any(|d| d.start <= shot.1 && d.end > g.end);
-                if !conflict {
-                    re = shot.1;
-                }
-            }
-        }
-        let mut mk = Marker::new(
-            Kind::Poster,
-            rs,
-            re,
-            format!("Periodic pattern: posterization or retime (~{rate:.2} fps effective)"),
-            format!(
-                "one new image every {} frames, {} window(s), {coverage:.0} % of the shot; intent unknown{}",
-                g.period,
-                g.spans.len(),
-                if members.is_empty() { String::new() } else { format!(", {} repeat(s) included", members.len()) }
-            ),
-        );
-        members.sort();
-        mk.runs = members;
-        result.push(mk);
-    }
-    for p in drops {
-        let origin = if fps == 24 && p.period == 24 { 25 } else { 30 };
-        let mut mk = Marker::new(Kind::Drop, p.start, p.end, format!("Periodic motion peaks (possible {origin} to {fps} fps conversion)"), format!("one jump every {} frames, {:.0} % of cycles; motion peaks only, source rate not confirmed", p.period, 100.0 * p.support));
-        mk.interval = Some(p.period);
-        result.push(mk);
-    }
-    for (i, m) in original.into_iter().enumerate() {
-        if !used[i] {
-            result.push(m);
-        }
-    }
-    // Passages denses d'alertes temporelles d'un plan : un seul repère « motif complexe ».
-    result.sort_by_key(|m| (m.start, m.end, m.kind));
-    let mut output = Vec::new();
-    let mut by_shot: Vec<Vec<Marker>> = vec![Vec::new(); shots.len()];
-    for m in result {
-        match (m.kind.temporal(), shot_of(shots, m.start, m.end)) {
-            (true, Some(k)) => by_shot[k].push(m),
-            _ => output.push(m),
-        }
-    }
-    for items in by_shot {
-        let mut cluster: Vec<Marker> = Vec::new();
-        let mut last_end = -1;
-        for m in items {
-            if !cluster.is_empty() && m.start - (last_end + 1) > fps {
-                flush_cluster(std::mem::take(&mut cluster), &mut output, fps);
-                last_end = -1;
-            }
-            last_end = last_end.max(m.end);
-            cluster.push(m);
-        }
-        flush_cluster(cluster, &mut output, fps);
-    }
-    output
-}
-
-fn flush_cluster(cluster: Vec<Marker>, out: &mut Vec<Marker>, fps: i64) {
-    if cluster.is_empty() {
-        return;
-    }
-    let a = cluster[0].start;
-    let b = cluster.iter().map(|m| m.end).max().unwrap();
-    let mut kinds: Vec<Kind> = cluster.iter().map(|m| m.kind).collect();
-    kinds.sort();
-    kinds.dedup();
-    let seconds = (b - a + 1) as f64 / fps as f64;
-    let n = cluster.len();
-    if ((n >= 8 && kinds.len() >= 2) || n >= 12) && n as f64 / seconds.max(1.0) >= 0.8 {
-        let mut mk = Marker::new(Kind::Complex, a, b, "Complex temporal pattern (manual review)", format!("{n} repeat markers in {seconds:.1} s"));
-        mk.runs = cluster.iter().map(|m| (m.start, m.end)).collect();
-        out.push(mk);
-    } else {
-        out.extend(cluster);
-    }
 }
 
 #[cfg(test)]
@@ -1576,27 +1786,296 @@ mod tests {
         assert!(!t[24..54].iter().any(|p| p.status.is_repeat()));
     }
 
+    /// Autotests du script 11.11 (`TestMultiPhase` et la suite intégrée de `TestBlocks`).
     #[test]
-    fn motifs_periodiques() {
+    fn posterisation_multiphase() {
+        // Faible contraste global, mouvement régional net une image sur trois.
+        let mk = |n: usize, peak_local: f64, low_local: f64, low_changed: f64| -> Vec<Pair> {
+            (0..n).map(|i| if i % 3 == 0 { pair(0.51, peak_local, 0.01) } else { pair(0.43, low_local, low_changed) }).collect()
+        };
+        let mut m = mk(36, 3.0, 0.8, 0.001);
+        decide(&mut m, &[(0, 36)], 24);
+        let p = validate_multiphase(&mut m, &[(0, 36)], 24);
+        assert!(p.len() == 1 && p[0].period == 3 && p[0].start == 0 && p[0].end == 36 && p[0].phase == 1, "{p:?}");
+        assert!((0..36).filter(|i| i % 3 != 0).all(|i| m[i].status.is_repeat()), "{:?}", statuses(&m));
+        // Même modulation globale, mais du mouvement local partout.
+        let mut m = mk(36, 2.0, 2.0, 0.01);
+        decide(&mut m, &[(0, 36)], 24);
+        assert!(validate_multiphase(&mut m, &[(0, 36)], 24).is_empty());
+        // Cinq cycles seulement, plans séparés.
+        let mut m = mk(35, 3.0, 0.8, 0.001);
+        decide(&mut m, &[(0, 17), (18, 35)], 24);
+        assert!(validate_multiphase(&mut m, &[(0, 17), (18, 35)], 24).is_empty());
+        // Posterisation jusqu'à une coupe, phases fournies par la validation 256 px.
+        let mut m: Vec<Pair> = (0..60).map(|i| if i < 24 && (i + 1) % 3 == 0 { pair(1.5, 30.0, 0.1) } else { pair(0.38, 1.0, 0.001) }).collect();
+        m[27] = pair(0.38, 1.6, 0.001);
+        m[54] = pair(75.0, 100.0, 0.9);
+        let shots = [(0, 54), (55, 60)];
+        decide(&mut m, &shots, 24);
+        let v = validate_multiphase(&mut m, &shots, 24);
+        assert!(v.len() == 1 && v[0].period == 3, "{v:?}");
+        validate_blocks(&mut m, &shots, &v);
+        assert!(m[24..54].iter().all(|p| p.status.is_repeat()), "{:?}", statuses(&m));
+    }
+
+    #[test]
+    fn pics_de_mouvement() {
         let n = 96i64;
-        let lm: Vec<f64> = (1..n).map(|i| if i % 3 == 0 { 1.5 } else { 0.20 }).collect();
-        let p = scan_poster(&lm, &[(0, n - 1)], 6, false);
-        assert!(p.len() == 1 && p[0].period == 3 && p[0].end - p[0].start >= 85, "{p:?}");
-        let lm: Vec<f64> = (1..n).map(|i| if i % 3 == 0 { 0.235 } else { 0.20 }).collect();
-        let w = scan_weak_poster(&lm, &[(0, n - 1)], &[]);
-        assert!(w.len() == 1 && w[0].period == 3, "{w:?}");
         let lm: Vec<f64> = (1..n).map(|i| if i % 4 == 0 { 2.0 } else { 1.0 }).collect();
-        assert!(scan_poster(&lm, &[(0, n - 1)], 6, false).is_empty());
         let d = scan_drops(&lm, &[(0, n - 1)], 24);
         assert!(!d.is_empty() && d[0].period == 4, "{d:?}");
         let lm = vec![0.05; (n - 1) as usize];
         assert!(scan_drops(&lm, &[(0, n - 1)], 24).is_empty());
-        assert!(scan_poster(&lm, &[(0, n - 1)], 6, false).is_empty());
-        // Plan court : 4 cycles forts récupérés.
-        let lm: Vec<f64> = (1..=13).map(|i| if i % 3 == 1 { 2.0 } else { 0.2 }).collect();
-        assert!(scan_poster(&lm, &[(0, 13)], 6, false).is_empty());
-        let r = scan_poster(&lm, &[(0, 13)], 4, true);
-        assert!(r.len() == 1 && r[0].period == 3, "{r:?}");
+    }
+
+    /// Autotests du script 11.11 (`Fade1111.SelfTest`).
+    #[test]
+    fn fondus_au_noir() {
+        let mut y = vec![40.0; 60];
+        let mut b = vec![false; 60];
+        for i in 20..32 {
+            y[i] = 0.0;
+            b[i] = true;
+        }
+        for k in 1..=4 {
+            y[20 - k] = 4.0 * k as f64;
+            y[31 + k] = 4.0 * k as f64;
+        }
+        let n = short_black(&b, &y, 25);
+        assert!(n[20].is_some() && n[31].is_some() && n[19].is_none() && n[32].is_none(), "fondu des deux côtés");
+        let old = y[32];
+        y[32] = 40.0;
+        assert!(short_black(&b, &y, 25)[20].is_none(), "sortie franche");
+        y[32] = old;
+        let old = y[19];
+        y[19] = 40.0;
+        assert!(short_black(&b, &y, 25)[20].is_none(), "entrée franche");
+        y[19] = old;
+        y[33] = 1.0;
+        assert!(short_black(&b, &y, 25)[20].is_none(), "retour");
+        y[33] = 8.0;
+        for k in 1..=4 {
+            y[31 + k] = 1.5 * k as f64;
+        }
+        y[36..].fill(6.0);
+        assert!(short_black(&b, &y, 25)[20].is_none(), "montée insuffisante");
+        y[36..].fill(40.0);
+        for k in 1..=4 {
+            y[31 + k] = 4.0 * k as f64;
+        }
+        assert!(short_black(&b, &y, 12)[20].is_none(), "noir long : règle séparée");
+        let mut edge = vec![false; 60];
+        edge[..10].fill(true);
+        assert!(short_black(&edge, &y, 25)[0].is_none(), "bord de plage");
+        assert!(short_black(&b, &[], 25)[20].is_none(), "sans luminance");
+        y[32] = 1.0;
+        y[33] = 2.0;
+        y[34] = 3.0;
+        y[35] = 40.0;
+        assert!(short_black(&b, &y, 25)[20].is_none(), "palier sombre puis coupe");
+        let curve = [1.0, 2.0, 4.0, 7.0, 10.0, 9.5, 13.0, 17.0];
+        for k in 1..=curve.len() {
+            y[20 - k] = curve[k - 1];
+            y[31 + k] = curve[k - 1];
+        }
+        assert!(short_black(&b, &y, 25)[20].is_some(), "fondu courbe");
+        for i in 0..60 {
+            if !b[i] {
+                y[i] = 8.0;
+            }
+        }
+        y[19] = 4.0;
+        y[32] = 4.0;
+        assert!(short_black(&b, &y, 25)[20].is_some(), "fondu court vers une scène sombre");
+        let stepped = [0.2, 0.2, 2.2, 2.3, 20.3, 20.3, 34.0];
+        for i in 0..60 {
+            if !b[i] {
+                y[i] = 34.0;
+            }
+        }
+        for k in 1..=stepped.len() {
+            y[20 - k] = stepped[k - 1];
+            y[31 + k] = stepped[k - 1];
+        }
+        assert!(short_black(&b, &y, 25)[20].is_some(), "fondu par paliers");
+        y[32..].fill(40.0);
+        assert!(short_black(&b, &y, 25)[20].is_none(), "coupe franche");
+        let mut slow = vec![0.0; 120];
+        let mut sb = vec![false; 120];
+        sb[50..60].fill(true);
+        for k in 1..=50 {
+            let v = (k as f64 / 3.0).floor() * 0.75;
+            slow[50 - k] = v;
+            slow[59 + k] = v;
+        }
+        assert!(short_black(&sb, &slow, 25)[50].is_some(), "fenêtre de deux secondes");
+        // Petit titre sur noir : preuves globale et régionale mêlées.
+        let (mut yy, mut rr, mut mm, mut ss, mut bb) = (vec![40.0; 100], vec![80.0; 100], vec![100i64; 100], vec![10.0; 100], vec![false; 100]);
+        for j in 30..=45 {
+            bb[j] = true;
+            yy[j] = 0.0;
+            rr[j] = 0.0;
+            ss[j] = 0.0;
+            mm[j] = 0;
+        }
+        for k in 1..=8 {
+            yy[30 - k] = 4.0 * k as f64;
+            rr[30 - k] = 8.0 * k as f64;
+            yy[45 + k] = 0.1 * k as f64;
+            rr[45 + k] = 6.0 * k as f64;
+        }
+        assert!(short_black(&bb, &yy, 25)[30].is_none(), "titre : pas un fondu global");
+        let ev = |bb: &[bool], yy: &[f64], rr: &[f64], mm: &[i64], ss: &[f64], s: i64, l: i64| FadeData { strict: bb, luma: yy, regional: rr, max_y: mm, std: ss }.event_fade(s, l, 25);
+        assert!(ev(&bb, &yy, &rr, &mm, &ss, 30, 45), "fondu global et régional");
+        rr[46] = 80.0;
+        assert!(!ev(&bb, &yy, &rr, &mm, &ss, 30, 45), "bord régional franc gardé");
+        rr[46] = 6.0;
+        for j in 30..=58 {
+            bb[j] = true;
+            yy[j] = 0.0;
+            rr[j] = 0.0;
+            ss[j] = 0.0;
+            mm[j] = 0;
+        }
+        bb[59] = false;
+        yy[59] = 0.002;
+        rr[59] = 1.4;
+        mm[59] = 18;
+        ss[59] = 0.14;
+        for k in 1..=8 {
+            yy[59 + k] = k as f64;
+            rr[59 + k] = 4.0 * k as f64;
+        }
+        assert!(ev(&bb, &yy, &rr, &mm, &ss, 30, 59), "noir long, bout presque noir");
+        mm[59] = 40;
+        assert!(!ev(&bb, &yy, &rr, &mm, &ss, 30, 59), "bout clair gardé");
+        mm[59] = 18;
+        yy[60] = 40.0;
+        rr[60] = 80.0;
+        assert!(!ev(&bb, &yy, &rr, &mm, &ss, 30, 59), "presque noir puis sortie franche");
+        assert!(!ev(&bb, &yy, &rr, &mm, &ss, 0, 1), "sans noyau noir");
+    }
+
+    /// Autotests du script 11.11 (`Review118.SelfTest`).
+    #[test]
+    fn classement_des_cadences() {
+        for speed in [50, 60, 70, 75, 80, 90] {
+            let (mut a, mut b, mut s) = (Vec::new(), Vec::new(), -1i64);
+            for f in 1..=120i64 {
+                let rep = f * speed / 100 == (f - 1) * speed / 100;
+                if rep && s < 0 {
+                    s = f;
+                }
+                if !rep && s >= 0 {
+                    a.push(s);
+                    b.push(f - 1);
+                    s = -1;
+                }
+            }
+            if s >= 0 {
+                a.push(s);
+                b.push(120);
+            }
+            let g = group_runs(&a, &b, 25, 1);
+            assert!(g[0].label == "RETIME" && g[0].description.contains(&format!("{speed}% speed")), "retime {speed} {g:?}");
+        }
+        let x = group_runs(&[25, 50, 75, 125, 150, 175], &[25, 50, 75, 125, 150, 175], 25, 1);
+        assert!(x.len() == 1 && x[0].conversion && x[0].period == 25 && x[0].missing == 1, "{x:?}");
+        let x = group_runs(&[10, 35, 60, 92, 117, 142], &[10, 35, 60, 92, 117, 142], 25, 1);
+        assert!(x.len() == 2 && x[0].last == 2 && x[1].first == 3, "changement de phase {x:?}");
+        let af: Vec<i64> = (0..12).map(|k| k * 1001 / 41 + 100).collect();
+        let x = group_runs(&af, &af, 25, 1);
+        assert!(x[0].conversion && x[0].period == 1001 && x[0].description.contains("41 repeated"), "23.976 -> 25 {x:?}");
+        let x = group_runs(&[5, 10, 15, 20, 25], &[5, 10, 15, 20, 25], 30000, 1001);
+        assert!(x[0].conversion && x[0].period == 5 && x[0].description.contains("23.976 -> 29.97 fps"), "{x:?}");
+        let x = group_runs(&[4, 7, 10, 13, 16], &[5, 8, 11, 14, 17], 24, 1);
+        assert!(x[0].kind == "poster" && x[0].period == 3, "{x:?}");
+        let mut strict = vec![false; 53];
+        strict[..24].fill(true);
+        strict[25..50].fill(true);
+        let q = sustained_black(&strict, 25);
+        assert!(!q[0] && !q[24] && q[25] && q[49] && !q[50]);
+        let x = group_runs(&[10, 12, 15], &[10, 12, 15], 25, 1);
+        assert!(x.len() == 1 && x[0].label == "IRREGULAR CADENCE", "{x:?}");
+    }
+
+    fn tc25(f: i64) -> String {
+        TcBase { fps: 25, drop: false }.format(f)
+    }
+
+    /// Paires (avec contexte) dont les destinations `holds` sont des répétitions, dans un seul plan
+    /// de 0 à `n` - 1.
+    fn ledger_with(n: usize, holds: &[std::ops::RangeInclusive<usize>]) -> Vec<Pair> {
+        let mut m: Vec<Pair> = (0..n - 1).map(|_| pair(2.0, 4.0, 0.3)).collect();
+        for r in holds {
+            for f in r.clone() {
+                m[f - 1].status = Status::RepeatVisual;
+                m[f - 1].context_median = 0.5;
+                m[f - 1].context_count = 12;
+                m[f - 1].mad = 0.01;
+            }
+        }
+        m
+    }
+
+    /// Autotests du script 11.11 (`Test-Review118Presentation`), avec un décalage nul.
+    #[test]
+    fn presentation_noir_et_fondus() {
+        let shot = [(0i64, 79i64)];
+        let m = ledger_with(80, &[1..=24, 31..=54]);
+        let mut uni = vec![Uniform { mean: 40.0, max: 100, sd: 10.0, tile_hi: 80.0, ..Uniform::default() }; 80];
+        let black = Uniform { mean: 0.0, max: 0, sd: 0.0, tile_hi: 0.0, black: true, ..Uniform::default() };
+        for u in &mut uni[..25] {
+            *u = black;
+        }
+        let r = final_markers(&m, &uni, &shot, &[], 25, Rate { num: 25, den: 1 }, &tc25);
+        assert!(r.len() == 1 && r[0].start == 31, "noir strict écarté {r:?}");
+        uni[24] = Uniform { black: false, ..uni[24] };
+        let r = final_markers(&m, &uni, &shot, &[], 25, Rate { num: 25, den: 1 }, &tc25);
+        assert_eq!(r.len(), 2, "noir court gardé {r:?}");
+        // Noir court entre deux fondus.
+        let m = ledger_with(80, &[12..=21, 31..=54]);
+        let mut uni = vec![Uniform { mean: 40.0, max: 100, sd: 10.0, tile_hi: 80.0, ..Uniform::default() }; 80];
+        for u in &mut uni[11..=21] {
+            *u = black;
+        }
+        for k in 1..=4 {
+            uni[11 - k].mean = 4.0 * k as f64;
+            uni[21 + k].mean = 4.0 * k as f64;
+        }
+        let r = final_markers(&m, &uni, &shot, &[], 25, Rate { num: 25, den: 1 }, &tc25);
+        assert!(r.len() == 1 && r[0].start == 31, "fondus des deux côtés {r:?}");
+        uni[22].mean = 40.0;
+        let r = final_markers(&m, &uni, &shot, &[], 25, Rate { num: 25, den: 1 }, &tc25);
+        assert_eq!(r.len(), 2, "un côté franc {r:?}");
+    }
+
+    /// Deux copies nettes à une seconde dans un plan court (`Test-Review89`).
+    #[test]
+    fn cadence_probable_sur_deux_copies() {
+        let mut m: Vec<Pair> = (0..470).map(|_| pair(2.0, 4.0, 0.3)).collect();
+        for f in [425usize, 449] {
+            m[f - 1] = Pair { status: Status::RepeatVisual, context_median: 0.5, context_count: 12, mad: 0.015, ..m[f - 1] };
+        }
+        let uni = vec![Uniform { mean: 40.0, max: 100, sd: 10.0, tile_hi: 80.0, ..Uniform::default() }; 470];
+        let r = final_markers(&m, &uni, &[(0, 411), (412, 469)], &[], 25, Rate { num: 25, den: 1 }, &tc25);
+        assert!(r.len() == 1 && r[0].kind == "cadence" && (r[0].start, r[0].end) == (425, 450), "{r:?}");
+        assert!(r[0].detail.starts_with("POSSIBLE REPEAT CADENCE\nObserved separation: 24 frames"), "{}", r[0].detail);
+        m[448].mad = 0.4;
+        let r = final_markers(&m, &uni, &[(0, 411), (412, 469)], &[], 25, Rate { num: 25, den: 1 }, &tc25);
+        assert_eq!(r.len(), 2, "{r:?}");
+    }
+
+    #[test]
+    fn nombres_comme_dotnet() {
+        assert_eq!(num3(1.04), "1.04");
+        assert_eq!(num3(26.0 / 25.0), "1.04");
+        assert_eq!(num3(24000.0 / 1001.0), "23.976");
+        assert_eq!(num3(30000.0 / 1001.0), "29.97");
+        assert_eq!(num3(12.5), "12.5");
+        assert_eq!(round3_even(8.0), 8.0);
+        assert_eq!(Rate::of(23.976), Rate { num: 24000, den: 1001 });
+        assert_eq!(Rate::of(25.0), Rate { num: 25, den: 1 });
     }
 
     fn texture(w: usize, h: usize, pos: f64) -> Vec<u8> {
@@ -1620,7 +2099,7 @@ mod tests {
             }
             a.push(&texture(w, h, pos));
         }
-        let r = analyze(&a, TcBase { fps: 25, drop: false }, 0);
+        let r = analyze(&a, TcBase { fps: 25, drop: false }, 0, Rate { num: 25, den: 1 });
         let holds: Vec<&Event> = r.events.iter().filter(|e| e.check == "temporal.hold").collect();
         assert_eq!(holds.len(), 1, "{:?}", r.events);
         assert!((60..=61).contains(&holds[0].start_frame) && holds[0].end_frame == 69, "{:?}", holds[0]);
@@ -1636,7 +2115,7 @@ mod tests {
         for i in 0..150 {
             a.push(&texture(w, h, i as f64 * 0.15));
         }
-        let r = analyze(&a, TcBase { fps: 24, drop: false }, 0);
+        let r = analyze(&a, TcBase { fps: 24, drop: false }, 0, Rate { num: 24, den: 1 });
         assert!(!r.events.iter().any(|e| e.check == "temporal.repeat" || e.check == "temporal.hold"), "{:?}", r.events);
     }
 
@@ -1716,12 +2195,5 @@ mod tests {
         assert_eq!(st[1], "accepted");
         assert_eq!(st[4], "duration-reject");
         assert_eq!(st[16], "range-edge");
-    }
-
-    #[test]
-    fn arrondi_comme_dotnet() {
-        assert_eq!(round_half_even(4.5), 4);
-        assert_eq!(round_half_even(5.5), 6);
-        assert_eq!(round_half_even(5.4), 5);
     }
 }

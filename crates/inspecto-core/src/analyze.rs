@@ -30,6 +30,16 @@ pub enum Verdict {
     Failed,
 }
 
+/// Durée d'une étape de l'analyse, pour savoir où passe le temps. Les passes de lecture tournent
+/// en parallèle : leurs durées se chevauchent, la plus longue fixe la durée totale.
+#[derive(Clone, Debug, Serialize)]
+pub struct StepTime {
+    pub step: String,
+    pub seconds: f64,
+    /// Images, cadence de traitement, part du travail d'inspecto et attente de FFmpeg.
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FileReport {
     pub path: String,
@@ -63,6 +73,9 @@ pub struct FileReport {
     pub detail_ratio: Option<f64>,
     pub compare: Option<CompareSummary>,
     pub seconds: f64,
+    /// Durée de chaque étape.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timings: Vec<StepTime>,
     /// Résultat de la comparaison à la spec de livraison, si le profil en a une.
     pub spec: Option<SpecResult>,
     /// Formes d'onde par piste, pour la timeline (pas dans le JSON). Partagées (`Arc`) : l'interface
@@ -117,6 +130,7 @@ impl FileReport {
             detail_ratio: None,
             compare: None,
             seconds: 0.0,
+            timings: Vec::new(),
             spec: None,
             waveforms: Default::default(),
         }
@@ -281,6 +295,7 @@ fn run(
 ) -> anyhow::Result<FileReport> {
     let t0 = Instant::now();
     let info = probe::probe(tools, path)?;
+    let times: Mutex<Vec<StepTime>> = Mutex::new(vec![step("File probe", t0.elapsed().as_secs_f64(), String::new())]);
     let (base, start) = info.tc_origin();
     let video = info.main_video().cloned();
     if let Some(v) = &video {
@@ -318,7 +333,8 @@ fn run(
     let programs = audio::programs(&info.audio);
 
     let luma_out = Mutex::new(None);
-    let stats_out = Mutex::new(None);
+    let stats_out: Mutex<Option<anyhow::Result<stats::Measurer>>> = Mutex::new(None);
+    let idet_out: Mutex<Option<anyhow::Result<Vec<char>>>> = Mutex::new(None);
     let audio_out = Mutex::new(Vec::new());
     let program_out = Mutex::new(Vec::new());
     let stream_out = Mutex::new(None);
@@ -332,8 +348,9 @@ fn run(
         None => expected as f64 / rate,
     };
     let need_audio = !info.audio.is_empty() && (any(AUDIO) || any(PROGRAM));
-    let luma_m = Meter::new(expected.max(1) as f64);
-    let stats_m = Meter::new(duration);
+    // Passe image : en images.
+    let picture_m = Meter::new(expected.max(1) as f64);
+    let idet_m = Meter::new(duration);
     let stream_m = Meter::new(duration);
     let audio_m: Vec<Meter> = if need_audio { info.audio.iter().map(|_| Meter::new(duration)).collect() } else { Vec::new() };
     let program_m: Vec<[Meter; 2]> = if need_audio && any(PROGRAM) { programs.iter().map(|_| [Meter::new(duration), Meter::new(duration)]).collect() } else { Vec::new() };
@@ -348,11 +365,11 @@ fn run(
     }
     let overall = || -> f32 {
         let mut parts: Vec<f32> = Vec::new();
-        if video.is_some() && need_luma {
-            parts.push(luma_m.fraction());
+        if video.is_some() && (need_luma || need_stats) {
+            parts.push(picture_m.fraction());
         }
         if video.is_some() && need_stats && duration > 0.0 {
-            parts.push(stats_m.fraction());
+            parts.push(idet_m.fraction());
         }
         if video.is_some() && need_stream && duration > 0.0 {
             parts.push(stream_m.fraction());
@@ -367,62 +384,76 @@ fn run(
     // Visages : une image par seconde, réduite, passée à un fil à part (le détecteur est lent).
     let faces_on = video.is_some() && p.on("faces");
     let face_every = rate.round().max(1.0) as i64;
-    let (face_tx, face_rx) = std::sync::mpsc::sync_channel::<(i64, Vec<u8>, usize, usize)>(4);
+    let (face_tx, face_rx) = std::sync::mpsc::sync_channel::<FaceJob>(4);
     let face_out: Mutex<Option<Vec<faces::FaceSample>>> = Mutex::new(None);
 
     std::thread::scope(|s| {
         let mut hs = Vec::new();
         if faces_on {
             let (rx, out) = (face_rx, &face_out);
+            let times = &times;
             hs.push(s.spawn(move || {
                 let mut fa = faces::FaceAnalyzer::new();
+                let (mut busy, mut n) = (0.0, 0);
                 while let Ok((f, img, w, h)) = rx.recv() {
+                    let t = Instant::now();
                     fa.push(f, &img, w, h);
+                    busy += t.elapsed().as_secs_f64();
+                    n += 1;
                 }
                 *out.lock().unwrap() = Some(fa.samples);
+                times.lock().unwrap().push(step("Face detection", busy, format!("{n} pictures, {} per picture (detector time only)", per(busy, n))));
             }));
         }
         let face_tx = faces_on.then_some(face_tx);
-        if let (Some(v), true) = (&video, need_luma) {
-            hs.push(s.spawn(|| {
-                let (w, h) = (v.width as usize, v.height as usize);
-                let sar = v.sar.split_once(':').and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0);
-                let mut ta = TemporalAnalyzer::new(w, h, sar);
-                let mut ba = BorderAnalyzer::default();
-                let mut sa = SharpnessAnalyzer::default();
-                let (b_on, s_on) = (p.on("borders"), p.on("sharpness") || p.on("upscale"));
-                let face_tx = face_tx;
-                let fk = faces::FaceAnalyzer::factor(w);
-                let r = frames::for_each_gray_frame(tools, path, container, v, win, ctl, |n, luma| {
-                    let f = n as i64;
-                    ta.push(luma);
-                    if b_on && BorderAnalyzer::wants(f) {
-                        ba.push(f, luma, w, h);
-                    }
-                    if s_on && SharpnessAnalyzer::wants(f) {
-                        sa.push(f, luma, w, h);
-                    }
-                    if let Some(tx) = &face_tx {
-                        if f % face_every == 0 {
-                            let (img, fw, fh) = faces::FaceAnalyzer::reduce(luma, w, h, fk);
-                            let _ = tx.send((f, img, fw, fh));
-                        }
-                    }
-                    if n % 25 == 0 {
-                        luma_m.at(n as f64);
-                    }
-                });
-                luma_m.done();
-                *luma_out.lock().unwrap() = Some((r, ta, ba, sa));
-            }));
-        }
-        if let (Some(v), true) = (&video, need_stats) {
-            hs.push(s.spawn(|| {
-                // Entrelacement : seulement si le fichier ne se déclare pas progressif (idet est lent ; un
-                // fichier déclaré progressif mais entrelacé n'est plus signalé).
-                let idet = p.on("interlace") && v.field_order != "progressive";
-                *stats_out.lock().unwrap() = Some(stats::measure(tools, path, container, v, win, ctl, &stats_m, idet, p.on("edit_warning")));
-                stats_m.done();
+        if let (Some(v), true) = (&video, need_luma || need_stats) {
+            // Entrelacement : seulement si le fichier ne se déclare pas progressif (idet est lent ;
+            // un fichier déclaré progressif mais entrelacé n'est plus signalé). Lecture à part.
+            if need_stats && p.on("interlace") && v.field_order != "progressive" {
+                let (times, idet_out, idet_m) = (&times, &idet_out, &idet_m);
+                hs.push(s.spawn(move || {
+                    let start = Instant::now();
+                    let r = stats::fields(tools, path, container, v, win, ctl, idet_m);
+                    idet_m.done();
+                    times.lock().unwrap().push(step("Interlace detection (FFmpeg idet)", start.elapsed().as_secs_f64(), String::new()));
+                    *idet_out.lock().unwrap() = Some(r);
+                }));
+            } else {
+                idet_m.done();
+            }
+            let picture_m = &picture_m;
+            let setup = PictureSetup {
+                tools,
+                path,
+                container,
+                v,
+                window: win,
+                ctl,
+                luma: need_luma,
+                stats: need_stats,
+                borders: need_luma && p.on("borders"),
+                sharpness: need_luma && (p.on("sharpness") || p.on("upscale")),
+                screens: p.on("edit_warning"),
+                faces: face_tx.map(|tx| (tx, face_every)),
+                meter: picture_m,
+            };
+            let (times, stats_out, luma_out) = (&times, &stats_out, &luma_out);
+            hs.push(s.spawn(move || {
+                let start = Instant::now();
+                let out = picture_pass(setup);
+                picture_m.done();
+                let wall = start.elapsed().as_secs_f64();
+                times.lock().unwrap().push(step("Picture pass (all picture checks)", wall, out.detail(wall, v)));
+                if need_stats {
+                    *stats_out.lock().unwrap() = Some(match &out.decode {
+                        Ok(d) if d.frames > 0 || ctl.cancelled() => Ok(out.measurer),
+                        Ok(d) => Err(anyhow::anyhow!("{}", d.errors.first().cloned().unwrap_or_else(|| "no picture decoded".into()))),
+                        Err(e) => Err(anyhow::anyhow!("{e}")),
+                    });
+                }
+                if need_luma {
+                    *luma_out.lock().unwrap() = Some((out.decode, out.temporal, out.borders, out.sharpness));
+                }
             }));
         }
         if need_audio {
@@ -433,8 +464,10 @@ fn run(
                     if ctl.stop_point() {
                         return;
                     }
+                    let start = Instant::now();
                     let r = audio::analyze_stream(tools, path, container, a, i, p, &wctx, win, ctl, &audio_m[i]);
                     audio_m[i].done();
+                    times.lock().unwrap().push(step(&format!("Audio track {}", i + 1), start.elapsed().as_secs_f64(), String::new()));
                     audio_out.lock().unwrap().push((i, r));
                 }
                 if any(PROGRAM) {
@@ -448,7 +481,9 @@ fn run(
                             (*i == g.first || Some(*i) == g.second) && r.as_ref().is_ok_and(|r| r.channels.iter().any(|c| c.corrupted_samples > 0))
                         });
                         let g = &audio::Program { scrub: corrupted, ..g.clone() };
+                        let start = Instant::now();
                         let r = audio::analyze_program(tools, path, container, g, duration, p, &wctx, win, ctl, [&m[0], &m[1]]);
+                        times.lock().unwrap().push(step(&format!("Loudness of {}", g.name().to_lowercase()), start.elapsed().as_secs_f64(), String::new()));
                         m[0].done();
                         m[1].done();
                         program_out.lock().unwrap().push((g.clone(), r));
@@ -458,13 +493,17 @@ fn run(
         }
         if let (Some(v), true) = (&video, need_stream) {
             hs.push(s.spawn(|| {
+                let start = Instant::now();
                 *stream_out.lock().unwrap() = Some(stream::analyze(tools, path, v, win, ctl, &stream_m));
                 stream_m.done();
+                times.lock().unwrap().push(step("Bitrate and frame types", start.elapsed().as_secs_f64(), String::new()));
             }));
         }
         if let (Some(v), true, Some(rf)) = (&video, p.on("compare"), reference) {
             hs.push(s.spawn(|| {
+                let start = Instant::now();
                 *compare_out.lock().unwrap() = Some(compare::compare(tools, path, rf, v.width, v.height, p.v("compare.psnr"), &wctx, win, ctl));
+                times.lock().unwrap().push(step("Comparison with the source", start.elapsed().as_secs_f64(), String::new()));
             }));
         }
         while hs.iter().any(|h: &std::thread::ScopedJoinHandle<()>| !h.is_finished()) {
@@ -479,6 +518,7 @@ fn run(
         }
         ctl.set_stage("Classifying the results");
     });
+    let passes_end = Instant::now();
     if ctl.cancelled() {
         anyhow::bail!("cancelled");
     }
@@ -497,8 +537,13 @@ fn run(
     }
 
     let mut analyzer = None;
+    // Une passe image en échec n'est signalée qu'une fois, même si les mesures en dépendaient aussi.
+    let mut picture_failed = false;
     match luma_out.into_inner().unwrap() {
-        Some((Err(e), ..)) => events.push(not_run("Picture decoding", &e)),
+        Some((Err(e), ..)) => {
+            events.push(not_run("Picture decoding", &e));
+            picture_failed = true;
+        }
         Some((Ok(r), ta, ba, sa)) => {
             report.decoded_frames = r.frames;
             report.decode_errors = r.errors.clone();
@@ -522,8 +567,11 @@ fn run(
             }
             if r.frames == 0 {
                 events.push(ctx.whole("decode", Severity::Error, "No picture decoded", "the picture checks verified nothing"));
+                picture_failed = true;
             }
-            let tr = temporal::analyze(&ta, base, start + w0);
+            let t = Instant::now();
+            let tr = temporal::analyze(&ta, base, start + w0, temporal::Rate::of(rate));
+            times.lock().unwrap().push(step("Temporal classification", t.elapsed().as_secs_f64(), format!("{} shots", tr.shot_count)));
             report.shots = tr.shot_count;
             report.shot_list = tr.shots.clone();
             for e in tr.events {
@@ -548,7 +596,7 @@ fn run(
             }
             if p.on("upscale") {
                 // Rapport « détail fin / détail moyen » ; mesuré : proxies d'origine 0,37 à 0,45 (dont
-                // un plan mou), agrandis 1,5x 0,21 et 2x 0,17. Seuil par défaut 0,28.
+                // un plan mou), agrandis 1,5x 0,21 et 2x 0,17 (seuil par défaut dans `profile`).
                 let limit = p.v("upscale.ratio");
                 if let Some(dr) = report.detail_ratio.filter(|dr| *dr < limit) {
                     events.push(
@@ -563,7 +611,15 @@ fn run(
     }
     let mut frame_stats = Vec::new();
     if let (Some(res), Some(v)) = (stats_out.into_inner().unwrap(), &video) {
-        match res {
+        let fields = match idet_out.into_inner().unwrap() {
+            Some(Ok(f)) => Some(f),
+            Some(Err(e)) => {
+                events.push(not_run("Interlace detection", &e));
+                None
+            }
+            None => None,
+        };
+        match res.and_then(|me| me.finish(fields)) {
             Ok(frames) => {
                 let (ev, sum) = stats::detect(&frames, v, p, &wctx);
                 // Bandeau d'analyse : il couvre tout le plan où l'effet est posé, de sa première à
@@ -575,6 +631,7 @@ fn run(
                 report.stats = Some(sum);
                 frame_stats = frames;
             }
+            Err(_) if picture_failed => {}
             Err(e) => events.push(not_run("Picture measurements", &e)),
         }
     }
@@ -668,8 +725,162 @@ fn run(
     report.renumber();
     report.media = Some(info);
     report.seconds = t0.elapsed().as_secs_f64();
+    let mut timings = times.into_inner().unwrap();
+    timings.push(step("Results (all checks after reading)", passes_end.elapsed().as_secs_f64(), "temporal classification included".into()));
+    timings.push(step("Total", report.seconds, "reading passes run in parallel".into()));
+    report.timings = timings;
     progress(1.0);
     Ok(report)
+}
+
+/// Réglages de la passe image : une lecture du fichier pour tous les contrôles d'image.
+struct PictureSetup<'a> {
+    tools: &'a Tools,
+    path: &'a Path,
+    container: &'a str,
+    v: &'a probe::VideoStream,
+    window: Option<&'a crate::tools::Window>,
+    ctl: &'a Control,
+    /// Détecteurs sur la luminance (temporel, bords, netteté, visages).
+    luma: bool,
+    /// Mesures sur l'image YUV (`stats::Measurer`).
+    stats: bool,
+    borders: bool,
+    sharpness: bool,
+    /// Bandeaux et écrans des logiciels de montage (mesures).
+    screens: bool,
+    /// Visages : une image toutes les `n` envoyée au fil du détecteur.
+    faces: Option<(std::sync::mpsc::SyncSender<FaceJob>, i64)>,
+    meter: &'a Meter,
+}
+
+/// Image réduite envoyée au détecteur de visages : (image, pixels, largeur, hauteur).
+type FaceJob = (i64, Vec<u8>, usize, usize);
+
+/// Résultat de la passe image.
+struct PictureOut {
+    decode: anyhow::Result<frames::DecodeReport>,
+    temporal: TemporalAnalyzer,
+    borders: BorderAnalyzer,
+    sharpness: SharpnessAnalyzer,
+    measurer: stats::Measurer,
+    times: PassTimes,
+}
+
+/// Temps de calcul d'inspecto dans la passe image, en secondes. Mesures, temporel et netteté
+/// tournent en même temps : leurs temps se chevauchent.
+#[derive(Default)]
+struct PassTimes {
+    temporal: f64,
+    borders: f64,
+    sharpness: f64,
+    faces: f64,
+    /// Temps de l'image entière dans inspecto ; le reste de la passe est l'attente des images.
+    own: f64,
+}
+
+impl PictureOut {
+    /// Détail de la ligne « Picture pass » du minutage.
+    fn detail(&self, wall: f64, v: &probe::VideoStream) -> String {
+        let (tm, m) = (&self.times, self.measurer.work);
+        let frames = self.decode.as_ref().map(|r| r.frames).unwrap_or(0);
+        let decoding = if frames::hardware_decode(v).is_some() { "decoding, VideoToolbox requested" } else { "decoding" };
+        format!(
+            "{frames} frames at {rate}; inspecto {own:.1} s on {cores} cores: temporal {t:.1}, borders {b:.1}, sharpness {s:.1}, faces {f:.1}, levels {levels:.1}, active picture {active:.1}, quarter copy {quarter:.1}, colour (gamut, warnings) {colour:.1} (levels next to active picture, quarter copy and colour, which run one after the other; temporal and sharpness at the same time); waiting for FFmpeg ({decoding}) {wait:.1} s",
+            levels = m.levels,
+            active = m.active,
+            quarter = m.quarter,
+            colour = m.colour,
+            rate = rate_of(frames, wall),
+            own = tm.own,
+            cores = frames::workers(),
+            t = tm.temporal,
+            b = tm.borders,
+            s = tm.sharpness,
+            f = tm.faces,
+            wait = (wall - tm.own).max(0.0),
+        )
+    }
+}
+
+/// Passe image : chaque image décodée passe aux mesures, au temporel et à la netteté (en même
+/// temps : ils ne partagent que l'image, en lecture), puis aux bords et aux visages.
+fn picture_pass(c: PictureSetup) -> PictureOut {
+    let v = c.v;
+    let (w, h) = (v.width as usize, v.height as usize);
+    let sar = v.sar.split_once(':').and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0);
+    let mut ta = TemporalAnalyzer::new(w, h, sar);
+    let mut ba = BorderAnalyzer::default();
+    let mut sa = SharpnessAnalyzer::default();
+    let mut me = stats::Measurer::new(v, c.screens);
+    let fk = faces::FaceAnalyzer::factor(w);
+    let mut tm = PassTimes::default();
+    let decode = frames::for_each_frame(c.tools, c.path, c.container, v, c.window, c.ctl, |n, pic| {
+        let f = n as i64;
+        let luma = pic.gray;
+        let t = Instant::now();
+        let ((_, ts), tt) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        if c.stats {
+                            me.push(pic);
+                        }
+                    },
+                    || {
+                        let t = Instant::now();
+                        if c.sharpness && SharpnessAnalyzer::wants(f) {
+                            sa.push(f, luma, w, h);
+                        }
+                        t.elapsed().as_secs_f64()
+                    },
+                )
+            },
+            || {
+                let t = Instant::now();
+                if c.luma {
+                    ta.push(luma);
+                }
+                t.elapsed().as_secs_f64()
+            },
+        );
+        tm.temporal += tt;
+        tm.sharpness += ts;
+        let t1 = Instant::now();
+        if c.borders && BorderAnalyzer::wants(f) {
+            ba.push(f, luma, w, h);
+        }
+        let t2 = Instant::now();
+        tm.borders += (t2 - t1).as_secs_f64();
+        if let Some((tx, every)) = &c.faces {
+            if f % every == 0 {
+                let (img, fw, fh) = faces::FaceAnalyzer::reduce(luma, w, h, fk);
+                let _ = tx.send((f, img, fw, fh));
+            }
+        }
+        tm.faces += t2.elapsed().as_secs_f64();
+        tm.own += t.elapsed().as_secs_f64();
+        if n % 25 == 0 {
+            c.meter.at(n as f64);
+        }
+    });
+    PictureOut { decode, temporal: ta, borders: ba, sharpness: sa, measurer: me, times: tm }
+}
+
+fn step(name: &str, seconds: f64, detail: String) -> StepTime {
+    StepTime { step: name.into(), seconds, detail }
+}
+
+/// Cadence de traitement d'une passe, en images par seconde.
+fn rate_of(frames: u64, wall: f64) -> String {
+    if wall <= 0.0 || frames == 0 {
+        return "-".into();
+    }
+    format!("{:.0} frames/s", frames as f64 / wall)
+}
+
+fn per(busy: f64, n: usize) -> String {
+    if n == 0 { "-".into() } else { format!("{:.0} ms", 1000.0 * busy / n as f64) }
 }
 
 fn timecode_checks(info: &MediaInfo, base: TcBase, kind: ProfileKind, ctx: &TcCtx) -> Vec<Event> {
@@ -682,7 +893,7 @@ fn timecode_checks(info: &MediaInfo, base: TcBase, kind: ProfileKind, ctx: &TcCt
             "start TC missing: conform and sync will rely on file names",
         )),
         Some(tc) => {
-            let frames_field: Option<u32> = tc.rsplit(|c| c == ':' || c == ';').next().and_then(|f| f.parse().ok());
+            let frames_field: Option<u32> = tc.rsplit([':', ';']).next().and_then(|f| f.parse().ok());
             if frames_field.map(|f| f >= base.fps).unwrap_or(true) {
                 ev.push(ctx.whole("timecode", Severity::Error, "Invalid start timecode", format!("{tc} does not fit {} fps", base.fps)));
             }
@@ -700,7 +911,7 @@ fn timecode_checks(info: &MediaInfo, base: TcBase, kind: ProfileKind, ctx: &TcCt
 /// « 50A_03_soft focus » donne « 50A ». Sans numéro de prise : pas de clé.
 pub fn take_key(name: &str) -> Option<String> {
     let stem = Path::new(name).file_stem()?.to_string_lossy().to_string();
-    let tokens: Vec<&str> = stem.split(|c: char| c == '_' || c == '-' || c == ' ' || c == '.').filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<&str> = stem.split(['_', '-', ' ', '.']).filter(|t| !t.is_empty()).collect();
     let pos = tokens.iter().rposition(|t| t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit()))?;
     if pos == 0 {
         return None;
@@ -722,24 +933,13 @@ pub fn batch_checks(reports: &mut [FileReport], p: &Profile) {
             let names: Vec<String> = idx.iter().map(|&i| reports[i].name.clone()).collect();
             for &i in &idx {
                 let others: Vec<&String> = idx.iter().filter(|&&j| j != i).map(|&j| &names[idx.iter().position(|&k| k == j).unwrap()]).collect();
-                reports[i].events.push(Event {
-                    check: "timecode".into(),
-                    severity: Severity::Warning,
-                    start_frame: -1,
-                    end_frame: -1,
-                    // Événement sans position : le TC de départ est dans le détail.
-                    tc_in: String::new(),
-                    tc_out: String::new(),
-                    label: "Same start timecode and length as another file (duplicate?)".into(),
-                    detail: format!("{tc}, also: {}", others.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
-                    experimental: false,
-                    track: None,
-                    channel: None,
-                    thumbnail: None,
-                    id: 0,
-                    ignored: false,
-                    occurrences: Vec::new(),
-                });
+                // Événement sans position : le TC de départ est dans le détail.
+                reports[i].events.push(Event::whole(
+                    "timecode",
+                    Severity::Warning,
+                    "Same start timecode and length as another file (duplicate?)",
+                    format!("{tc}, also: {}", others.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                ));
             }
         }
     }
@@ -756,23 +956,9 @@ pub fn batch_checks(reports: &mut [FileReport], p: &Profile) {
             for &i in &idx {
                 let s = reports[i].sharpness.unwrap();
                 if s < 0.6 * best {
-                    reports[i].events.push(Event {
-                        check: "sharpness".into(),
-                        severity: Severity::Warning,
-                        start_frame: -1,
-                        end_frame: -1,
-                        tc_in: String::new(),
-                        tc_out: String::new(),
-                        label: "Softer than other takes of the same shot".into(),
-                        detail: format!("sharpness {:.0} % of {best_name}", s / best * 100.0),
-                        experimental: true,
-                        track: None,
-                        channel: None,
-                        thumbnail: None,
-                        id: 0,
-                        ignored: false,
-                        occurrences: Vec::new(),
-                    });
+                    reports[i].events.push(
+                        Event::whole("sharpness", Severity::Warning, "Softer than other takes of the same shot", format!("sharpness {:.0} % of {best_name}", s / best * 100.0)).experimental(),
+                    );
                 }
             }
         }
